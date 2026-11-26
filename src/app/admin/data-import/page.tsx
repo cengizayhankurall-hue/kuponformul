@@ -93,15 +93,39 @@ export default function DataImportPage() {
       datesToSync.push({ dStr: `${d}/${m}/${y}`, isoDate: syncDate });
     }
 
-    // 1. Önce eklenti köprüsü deneniyor (Yerel IP, sıfır engel)
-    if (hasExtension) {
+    const isLocalhost = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+    const tryServerSync = async (): Promise<boolean> => {
+      try {
+        setSyncMessage('⚡ Sunucu üzerinden Maçkolik senkronizasyonu yapılıyor...');
+        const url = days ? `/api/cron/sync-results?days=${days}` : `/api/cron/sync-results?date=${syncDate}`;
+        const res = await fetch(url, { method: 'POST' });
+        const data = await res.json();
+
+        const count = data.totalSynced ?? data.matchesSynced ?? 0;
+        if (data.success && count > 0) {
+          setSyncMessage(`✅ ${data.message || `Toplam ${count} maç veritabanına başarıyla aktarıldı.`}`);
+          return true;
+        } else if (data.success && count === 0) {
+          return false;
+        } else {
+          throw new Error(data.error || 'Sonuçlar çekilemedi.');
+        }
+      } catch (e: any) {
+        console.warn('Sunucu sync denemesi başarısız:', e.message);
+        return false;
+      }
+    };
+
+    const tryExtensionSync = async (): Promise<boolean> => {
+      if (!hasExtension) return false;
       try {
         setSyncMessage('⚡ ST Formül Eklentisi üzerinden Maçkolik verileri çekiliyor...');
         const fetchPromise = new Promise<any[]>((resolve, reject) => {
           const timeout = setTimeout(() => {
             window.removeEventListener('message', onExtensionMsg);
-            reject(new Error('Eklenti yanıt süresi aşıldı (15 saniye).'));
-          }, 15000);
+            reject(new Error('Eklenti yanıt süresi aşıldı (6 saniye).'));
+          }, 6000);
 
           const onExtensionMsg = (ev: MessageEvent) => {
             if (ev.data?.type === 'ST_FETCH_MACKOLIK_DAYS_SUCCESS') {
@@ -127,36 +151,39 @@ export default function DataImportPage() {
           body: JSON.stringify({ days: dayResults })
         });
         const saveData = await saveRes.json();
-        if (saveData.success) {
+        if (saveData.success && (saveData.count > 0 || saveData.totalSaved > 0)) {
           setSyncMessage(`✅ ${saveData.message}`);
-          setLoadingSync(false);
-          return;
-        } else {
-          setSyncMessage(`❌ Veritabanı kayıt hatası: ${saveData.error}`);
-          setLoadingSync(false);
-          return;
+          return true;
         }
+        return false;
       } catch (extErr: any) {
-        console.warn('Eklenti üzerinden çekim başarısız oldu, sunucu deneniyor:', extErr);
+        console.warn('Eklenti üzerinden çekim denemesi:', extErr.message);
+        return false;
       }
-    }
+    };
 
-    // 2. Eklenti yoksa veya başarısız olursa sunucu üzerinden dene
     try {
-      setSyncMessage('⚡ Sunucu üzerinden Maçkolik senkronizasyonu deneniyor...');
-      const url = days ? `/api/cron/sync-results?days=${days}` : `/api/cron/sync-results?date=${syncDate}`;
-      const res = await fetch(url, { method: 'POST' });
-      const data = await res.json();
-
-      if (data.success && data.matchesSynced > 0) {
-        setSyncMessage(`✅ ${data.message}`);
-      } else if (data.success && data.matchesSynced === 0) {
-        setSyncMessage('⚠️ Vercel sunucusunun doğrudan Maçkolik erişimi engellendi (IP engeli). Lütfen ST Formül Chrome eklentisinin açık olduğundan emin olun.');
+      if (isLocalhost) {
+        // Localhost: Yerel Türkiye IP'si üzerinden doğrudan ve hızlı çek
+        const serverSuccess = await tryServerSync();
+        if (!serverSuccess) {
+          const extSuccess = await tryExtensionSync();
+          if (!extSuccess) {
+            setSyncMessage('⚠️ Seçilen tarih için maç verisi bulunamadı veya henüz maçlar tamamlanmadı.');
+          }
+        }
       } else {
-        setSyncMessage('❌ Hata: ' + (data.error || 'Sonuçlar çekilemedi.'));
+        // Canlı (Vercel): Önce eklenti köprüsü, olmazsa sunucu
+        let success = await tryExtensionSync();
+        if (!success) {
+          success = await tryServerSync();
+          if (!success) {
+            setSyncMessage('⚠️ Vercel sunucusunun doğrudan Maçkolik erişimi engellendi (IP engeli). Lütfen ST Formül Chrome eklentisinin açık olduğundan emin olun.');
+          }
+        }
       }
     } catch (err: any) {
-      setSyncMessage('❌ Bağlantı hatası: ' + err.message);
+      setSyncMessage('❌ Hata: ' + (err.message || 'Sonuçlar çekilemedi.'));
     } finally {
       setLoadingSync(false);
     }

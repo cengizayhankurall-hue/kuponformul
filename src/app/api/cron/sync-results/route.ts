@@ -250,6 +250,7 @@ export async function GET(request: Request) {
       success: true,
       message: `Toplam ${totalSynced} maç veritabanına başarıyla aktarıldı.`,
       totalSynced,
+      matchesSynced: totalSynced,
       details
     });
 
