@@ -3,6 +3,56 @@
 import React, { useState, useEffect } from 'react';
 import { RefreshCw, UploadCloud, Calendar, CheckCircle2, AlertCircle, Database } from 'lucide-react';
 
+function parseFlexibleDate(raw: string): { dStr: string; isoDate: string } | null {
+  if (!raw) return null;
+  const clean = raw.trim();
+
+  if (clean.includes('-')) {
+    const parts = clean.split('-');
+    if (parts.length === 3) {
+      const [y, m, d] = parts;
+      const dd = d.padStart(2, '0');
+      const mm = m.padStart(2, '0');
+      const yyyy = y.length === 2 ? `20${y}` : y;
+      return { dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` };
+    }
+  }
+
+  if (clean.includes('.')) {
+    const parts = clean.split('.');
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        const [yyyy, mm, dd] = parts;
+        return { dStr: `${dd.padStart(2, '0')}/${mm.padStart(2, '0')}/${yyyy}`, isoDate: `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}` };
+      } else {
+        const [d, m, y] = parts;
+        const dd = d.padStart(2, '0');
+        const mm = m.padStart(2, '0');
+        const yyyy = y.length === 2 ? `20${y}` : y;
+        return { dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` };
+      }
+    }
+  }
+
+  if (clean.includes('/')) {
+    const parts = clean.split('/');
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        const [yyyy, mm, dd] = parts;
+        return { dStr: `${dd.padStart(2, '0')}/${mm.padStart(2, '0')}/${yyyy}`, isoDate: `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}` };
+      } else {
+        const [d, m, y] = parts;
+        const dd = d.padStart(2, '0');
+        const mm = m.padStart(2, '0');
+        const yyyy = y.length === 2 ? `20${y}` : y;
+        return { dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` };
+      }
+    }
+  }
+
+  return null;
+}
+
 export default function DataImportPage() {
   // Excel State
   const [file, setFile] = useState<File | null>(null);
@@ -89,16 +139,23 @@ export default function DataImportPage() {
         datesToSync.push({ dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` });
       }
     } else {
-      const [y, m, d] = syncDate.split('-');
-      datesToSync.push({ dStr: `${d}/${m}/${y}`, isoDate: syncDate });
+      const parsed = parseFlexibleDate(syncDate);
+      if (parsed) {
+        datesToSync.push(parsed);
+      } else {
+        setSyncMessage('❌ Lütfen geçerli bir tarih seçin.');
+        setLoadingSync(false);
+        return;
+      }
     }
 
     const isLocalhost = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+    const targetDateParam = datesToSync[0]?.isoDate || syncDate;
 
     const tryServerSync = async (): Promise<boolean> => {
       try {
         setSyncMessage('⚡ Sunucu üzerinden Maçkolik senkronizasyonu yapılıyor...');
-        const url = days ? `/api/cron/sync-results?days=${days}` : `/api/cron/sync-results?date=${syncDate}`;
+        const url = days ? `/api/cron/sync-results?days=${days}` : `/api/cron/sync-results?date=${targetDateParam}`;
         const res = await fetch(url, { method: 'POST' });
         const data = await res.json();
 

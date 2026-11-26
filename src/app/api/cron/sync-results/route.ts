@@ -197,6 +197,56 @@ export async function fetchAndSyncDay(dStr: string, isoDate: string) {
   return uniqueMatches.length;
 }
 
+function parseFlexibleDate(raw: string): { dStr: string; isoDate: string } | null {
+  if (!raw) return null;
+  const clean = raw.trim();
+
+  if (clean.includes('-')) {
+    const parts = clean.split('-');
+    if (parts.length === 3) {
+      const [y, m, d] = parts;
+      const dd = d.padStart(2, '0');
+      const mm = m.padStart(2, '0');
+      const yyyy = y.length === 2 ? `20${y}` : y;
+      return { dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` };
+    }
+  }
+
+  if (clean.includes('.')) {
+    const parts = clean.split('.');
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        const [yyyy, mm, dd] = parts;
+        return { dStr: `${dd.padStart(2, '0')}/${mm.padStart(2, '0')}/${yyyy}`, isoDate: `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}` };
+      } else {
+        const [d, m, y] = parts;
+        const dd = d.padStart(2, '0');
+        const mm = m.padStart(2, '0');
+        const yyyy = y.length === 2 ? `20${y}` : y;
+        return { dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` };
+      }
+    }
+  }
+
+  if (clean.includes('/')) {
+    const parts = clean.split('/');
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        const [yyyy, mm, dd] = parts;
+        return { dStr: `${dd.padStart(2, '0')}/${mm.padStart(2, '0')}/${yyyy}`, isoDate: `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}` };
+      } else {
+        const [d, m, y] = parts;
+        const dd = d.padStart(2, '0');
+        const mm = m.padStart(2, '0');
+        const yyyy = y.length === 2 ? `20${y}` : y;
+        return { dStr: `${dd}/${mm}/${yyyy}`, isoDate: `${yyyy}-${mm}-${dd}` };
+      }
+    }
+  }
+
+  return null;
+}
+
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
@@ -206,11 +256,12 @@ export async function GET(request: Request) {
     const datesToSync: { dStr: string; isoDate: string }[] = [];
 
     if (dateParam) {
-      const [y, m, d] = dateParam.split('-');
-      datesToSync.push({
-        dStr: `${d}/${m}/${y}`,
-        isoDate: dateParam
-      });
+      const parsed = parseFlexibleDate(dateParam);
+      if (parsed) {
+        datesToSync.push(parsed);
+      } else {
+        return NextResponse.json({ success: false, error: 'Geçersiz tarih formatı (YYYY-MM-DD veya DD.MM.YYYY bekleniyor)' }, { status: 400 });
+      }
     } else if (daysParam !== null) {
       // Toplu gün çekme: Biten geçmiş günleri çek (1: Dün, 2: 2 Gün Önce, 3: 3 Gün Önce)
       for (let i = 1; i <= Math.min(daysParam, 7); i++) {
