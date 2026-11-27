@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import https from 'https';
 import fs from 'fs';
 import path from 'path';
+import { supabase } from '@/lib/supabase';
 
 export const dynamic = 'force-dynamic';
 
@@ -278,7 +279,14 @@ async function doFetch(): Promise<any[]> {
   const sorted = deduplicated.sort((a, b) => parseDateTime(a.date, a.time) - parseDateTime(b.date, b.time));
   if (sorted && sorted.length >= 10) {
     iddaaCache = { timestamp: Date.now(), data: sorted };
+    // Asynchronously update Supabase bulletin cache so Vercel & mobile always have live data
+    saveBulletinToSupabase(sorted).catch(() => {});
   } else if (!sorted || sorted.length === 0) {
+    const sbBulletin = await getBulletinFromSupabase();
+    if (sbBulletin.length > 0) {
+      iddaaCache = { timestamp: Date.now(), data: sbBulletin };
+      return sbBulletin;
+    }
     const fallback = getFallbackBulletin();
     if (fallback.length > 0) {
       iddaaCache = { timestamp: Date.now(), data: fallback };
@@ -286,6 +294,47 @@ async function doFetch(): Promise<any[]> {
     }
   }
   return sorted;
+}
+
+async function saveBulletinToSupabase(matches: any[]): Promise<void> {
+  try {
+    if (!supabase || !Array.isArray(matches) || matches.length < 10) return;
+    const payload = JSON.stringify(matches);
+    await supabase.from('past_matches').upsert([
+      {
+        match_date: '2099-01-01',
+        match_time: '00:00:00',
+        league: 'CACHE',
+        home_team: 'BULLETIN_CACHE',
+        away_team: 'CURRENT',
+        ms_score: payload
+      }
+    ], { onConflict: 'home_team,away_team,match_date' });
+  } catch (err) {
+    console.warn('Failed to save bulletin to Supabase:', err);
+  }
+}
+
+async function getBulletinFromSupabase(): Promise<any[]> {
+  try {
+    if (!supabase) return [];
+    const { data, error } = await supabase
+      .from('past_matches')
+      .select('ms_score')
+      .eq('home_team', 'BULLETIN_CACHE')
+      .eq('match_date', '2099-01-01')
+      .single();
+
+    if (!error && data?.ms_score) {
+      const parsed = JSON.parse(data.ms_score);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn('Supabase bulletin read error:', e);
+  }
+  return [];
 }
 
 function getFallbackBulletin(): any[] {
@@ -324,6 +373,14 @@ export async function fetchMackolikMatches(): Promise<any[]> {
   inFlightPromise = doFetch().catch(() => []).finally(() => { inFlightPromise = null; });
   const result = await inFlightPromise;
   if (!result || result.length === 0) {
+    // 1. First priority fallback: Supabase live cache (saved from local/admin)
+    const sbBulletin = await getBulletinFromSupabase();
+    if (sbBulletin.length > 0) {
+      iddaaCache = { timestamp: Date.now(), data: sbBulletin };
+      return sbBulletin;
+    }
+
+    // 2. Second priority fallback: static file
     const fallback = getFallbackBulletin();
     if (fallback.length > 0) {
       iddaaCache = { timestamp: Date.now(), data: fallback };
