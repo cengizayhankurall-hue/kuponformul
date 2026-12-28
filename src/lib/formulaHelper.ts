@@ -44,12 +44,18 @@ export function calculateOddsProbabilities(odds?: [string, string, string] | str
   return [p1, pX, p2];
 }
 
-// İddaa oranlarına göre 25.000 TL (2.500 Kolon) tavanlı 3 kademeli akıllı Toto kuponu üretici
-export function generateSmartIddaaSelections(matches: any[], maxColumns = 2500): string[][] {
+// İddaa oranlarına göre 3 kademeli akıllı Toto kuponu üretici
+// Veritabanı geçmiş oran analizi (dbProbabilities) varsa doğrudan onu baz alır; yoksa matematiksel oran olasılığına düşer.
+// Not: 25.000 TL (2.500 kolon) tavanı ham seçimde uygulanmaz; formül (14G/13G/12G) sonrası kolon sayısı düşer.
+// Yalnızca formül motorunun teknik üst sınırı (maxColumns, varsayılan 95.000 ham kombinasyon) korunur.
+export function generateSmartIddaaSelections(matches: any[], maxColumns = 95000): string[][] {
   if (!matches || matches.length === 0) return [];
 
   const analyzed = matches.map((m, idx) => {
-    const probs = calculateOddsProbabilities(m.odds, m.probabilities);
+    const probs =
+      Array.isArray(m.dbProbabilities) && m.dbProbabilities.length === 3
+        ? m.dbProbabilities
+        : calculateOddsProbabilities(m.odds, m.probabilities);
     const p1 = probs[0] || 33;
     const px = probs[1] || 33;
     const p2 = probs[2] || 34;
@@ -73,31 +79,43 @@ export function generateSmartIddaaSelections(matches: any[], maxColumns = 2500):
   const ranked = [...analyzed].sort((a, b) => b.favProb - a.favProb);
   const selections: string[][] = new Array(matches.length);
 
-  // 1. En yüksek favori oranına sahip ilk 5 maçı Banko (Tek) yap
-  const bankoIndices = new Set(ranked.slice(0, 5).map(r => r.idx));
-
-  // 2. Kalanlardan sürprize en açık / en yakın 2 maçı Kapalı (1-X-2) yap
-  const unrankedByCloseness = [...analyzed].filter(a => !bankoIndices.has(a.idx)).sort((a, b) => a.closeness - b.closeness);
-  const kapaliIndices = new Set(unrankedByCloseness.slice(0, 2).map(r => r.idx));
-
+  // 1. İddaa oran olasılıklarına göre doğal 3 kademeli seçim (25.000 TL sınırı olmadan):
+  // - Net favori (favProb >= %58, yaklaşık <= 1.60 oran): Banko (Tek)
+  // - Dengeli / sürprize çok açık maç (favProb <= %41 veya en güçlü-en zayıf farkı <= 14): Kapalı (1-X-2)
+  // - Orta seviye favori: Çifte Şans (en güçlü 2 ihtimal)
   analyzed.forEach(a => {
-    if (bankoIndices.has(a.idx)) {
+    if (a.favProb >= 58) {
       selections[a.idx] = [a.top1];
-    } else if (kapaliIndices.has(a.idx)) {
+    } else if (a.favProb <= 41 || a.closeness <= 14) {
       selections[a.idx] = ['1', 'X', '2'];
     } else {
       selections[a.idx] = [a.top1, a.top2];
     }
   });
 
-  // 3. Toplam kolon sayısı 2.500 kolonu (25.000 TL) aşıyorsa, güvenli sınıra inene kadar favori çifte şansları tek'e dönüştür
-  let currentCols = selections.reduce((acc, curr) => acc * (curr?.length || 1), 1);
-  if (currentCols > maxColumns) {
-    const remainingChances = ranked.filter(r => selections[r.idx]?.length === 2);
-    for (const r of remainingChances) {
-      if (currentCols <= maxColumns) break;
-      selections[r.idx] = [r.top1];
-      currentCols = Math.round(currentCols / 2);
+  // 2. Sadece teknik formül motoru tavanını (varsayılan 95.000 ham kombinasyon) aşıyorsa
+  // en güçlü favori ihtimallerinden başlayarak kademeli sadeleştirme yap (Kapalı -> Çifte Şans -> Banko)
+  if (maxColumns > 0) {
+    let currentCols = selections.reduce((acc, curr) => acc * (curr?.length || 1), 1);
+
+    if (currentCols > maxColumns) {
+      // Önce kapalı maçlardan favorisi en güçlü olanları çifte şansa indir
+      const kapaliRanked = ranked.filter(r => selections[r.idx]?.length === 3);
+      for (const r of kapaliRanked) {
+        if (currentCols <= maxColumns) break;
+        selections[r.idx] = [r.top1, r.top2];
+        currentCols = Math.round((currentCols / 3) * 2);
+      }
+    }
+
+    if (currentCols > maxColumns) {
+      // Hâlâ teknik sınırın üstündeyse, favorisi en güçlü çifte şansları bankoya indir
+      const doubleRanked = ranked.filter(r => selections[r.idx]?.length === 2);
+      for (const r of doubleRanked) {
+        if (currentCols <= maxColumns) break;
+        selections[r.idx] = [r.top1];
+        currentCols = Math.round(currentCols / 2);
+      }
     }
   }
 
@@ -269,79 +287,143 @@ export function generateFormula(
   // 12 Garanti -> 3 maça kadar hata payı (fark <= 3)
   const allowedDistance = 15 - guarantee;
 
+  // Her 15 maçlık kolonu 30-bit tam sayıya paketle (2 bit/maç: '1'->0, 'X'->1, '2'->2)
+  const encodeCombo = (col: string[]): number => {
+    let code = 0;
+    for (let i = 0; i < 15; i++) {
+      const v = col[i] === '1' ? 0 : col[i] === 'X' ? 1 : 2;
+      code |= v << (i * 2);
+    }
+    return code;
+  };
+
+  // Bitwise Hamming mesafesi (15 maç arasındaki farklı maç sayısı - 0..15)
+  const fastHamming = (a: number, b: number): number => {
+    const diff = a ^ b;
+    let m = (diff | (diff >>> 1)) & 0x15555555;
+    m = (m & 0x33333333) + ((m >>> 2) & 0x33333333);
+    m = (m + (m >>> 4)) & 0x0f0f0f0f;
+    return (m * 0x01010101) >>> 24;
+  };
+
+  // 14 Garanti (Hamming mesafesi <= 1) için O(30) sabit zamanlı komşu sayıcı & silici
+  const countUncoveredNeighborsDist1 = (code: number, set: Set<number>): number => {
+    let count = set.has(code) ? 1 : 0;
+    for (let i = 0; i < 15; i++) {
+      const shift = i * 2;
+      const cur = (code >>> shift) & 3;
+      const base = code & ~(3 << shift);
+      if (cur !== 0 && set.has(base)) count++;
+      if (cur !== 1 && set.has(base | (1 << shift))) count++;
+      if (cur !== 2 && set.has(base | (2 << shift))) count++;
+    }
+    return count;
+  };
+
+  const deleteNeighborsDist1 = (code: number, set: Set<number>): void => {
+    set.delete(code);
+    for (let i = 0; i < 15; i++) {
+      const shift = i * 2;
+      const cur = (code >>> shift) & 3;
+      const base = code & ~(3 << shift);
+      if (cur !== 0) set.delete(base);
+      if (cur !== 1) set.delete(base | (1 << shift));
+      if (cur !== 2) set.delete(base | (2 << shift));
+    }
+  };
+
+  const encodedAll = new Int32Array(M);
+  const codeToOrigIdx = new Map<number, number>();
+  for (let i = 0; i < M; i++) {
+    const code = encodeCombo(filteredCombos[i]);
+    encodedAll[i] = code;
+    codeToOrigIdx.set(code, i);
+  }
+
   // Açgözlü Küme Kapsama (Greedy Set Cover) Algoritması
-  const U = [...filteredCombos]; // Henüz kapsanmamış kombinasyonlar
-  const C: string[][] = []; // Seçilen kuponlar
+  const chosenOrigIndices: number[] = [];
+  const chosenCodes: number[] = [];
 
-  while (U.length > 0) {
-    let bestCol: string[] | null = null;
-    let bestCoveredIndices: number[] = [];
-    let maxCoverCount = 0;
+  if (guarantee === 14) {
+    // 14G için HashSet tabanlı O(30) komşu araması -> 100.000 ham kolonda bile < 300ms!
+    const uncoveredSet = new Set<number>();
+    for (let i = 0; i < M; i++) uncoveredSet.add(encodedAll[i]);
 
-    // Hızlandırmak için: Eğer kalan küme çok büyükse, tüm adayları denemek yerine 
-    // sadece henüz kapatılmamış elemanları aday olarak kullanırız.
-    // Bu, Greedy Set Cover için standart ve hızlı bir yaklaşımdır.
-    const searchPool = U.length > 1000 ? U.slice(0, 500) : U;
+    while (uncoveredSet.size > 0) {
+      const uSize = uncoveredSet.size;
+      const poolSize = uSize <= 1000 ? uSize : uSize <= 5000 ? 120 : uSize <= 20000 ? 40 : 20;
 
-    for (let i = 0; i < searchPool.length; i++) {
-      const candidate = searchPool[i];
-      let coverCount = 0;
-      const coveredIndices: number[] = [];
+      let bestCode = -1;
+      let maxCoverCount = 0;
+      let checked = 0;
 
-      for (let j = 0; j < U.length; j++) {
-        if (getHammingDistance(candidate, U[j]) <= allowedDistance) {
-          coverCount++;
-          coveredIndices.push(j);
+      for (const candidate of uncoveredSet) {
+        const coverCount = countUncoveredNeighborsDist1(candidate, uncoveredSet);
+        if (coverCount > maxCoverCount) {
+          maxCoverCount = coverCount;
+          bestCode = candidate;
+        }
+        // Teorik üst sınır (14 garanti için 1 + 30 = 31)
+        if (coverCount === 31) break;
+        checked++;
+        if (checked >= poolSize) break;
+      }
+
+      chosenCodes.push(bestCode);
+      chosenOrigIndices.push(codeToOrigIdx.get(bestCode)!);
+      deleteNeighborsDist1(bestCode, uncoveredSet);
+    }
+  } else {
+    // 13G ve 12G için bit-paketli dizi taraması (çıktı kolon sayısı az olduğu için çok hızlıdır)
+    const uncovered = new Int32Array(M);
+    const uncoveredOrigIdx = new Int32Array(M);
+    for (let i = 0; i < M; i++) {
+      uncovered[i] = encodedAll[i];
+      uncoveredOrigIdx[i] = i;
+    }
+
+    let uLen = M;
+    while (uLen > 0) {
+      let bestPoolPos = 0;
+      let maxCoverCount = 0;
+      const poolSize = uLen <= 1000 ? uLen : uLen <= 5000 ? 100 : uLen <= 20000 ? 30 : 12;
+
+      for (let i = 0; i < poolSize; i++) {
+        const candidate = uncovered[i];
+        let coverCount = 0;
+        for (let j = 0; j < uLen; j++) {
+          if (fastHamming(candidate, uncovered[j]) <= allowedDistance) {
+            coverCount++;
+          }
+        }
+        if (coverCount > maxCoverCount) {
+          maxCoverCount = coverCount;
+          bestPoolPos = i;
         }
       }
 
-      if (coverCount > maxCoverCount) {
-        maxCoverCount = coverCount;
-        bestCol = candidate;
-        bestCoveredIndices = coveredIndices;
+      const bestCode = uncovered[bestPoolPos];
+      chosenCodes.push(bestCode);
+      chosenOrigIndices.push(uncoveredOrigIdx[bestPoolPos]);
+
+      let writeIdx = 0;
+      for (let j = 0; j < uLen; j++) {
+        if (fastHamming(bestCode, uncovered[j]) > allowedDistance) {
+          uncovered[writeIdx] = uncovered[j];
+          uncoveredOrigIdx[writeIdx] = uncoveredOrigIdx[j];
+          writeIdx++;
+        }
       }
-
-      // Teorik üst sınır kontrolü (14 garanti için en fazla 31 eleman kaplayabilir)
-      if (guarantee === 14 && coverCount === 31) {
-        break;
-      }
-    }
-
-    if (!bestCol) {
-      // Güvenlik çıkışı
-      bestCol = U[0];
-      bestCoveredIndices = [0];
-    }
-
-    C.push(bestCol);
-
-    // Kapsanan elemanları U listesinden çıkar (indis kaymaması için sondan başa doğru sileriz)
-    bestCoveredIndices.sort((a, b) => b - a);
-    for (const idx of bestCoveredIndices) {
-      U.splice(idx, 1);
+      uLen = writeIdx;
     }
   }
 
-  // Başarı İhtimallerini Hesapla (Filtre Şartlarına ve Garanti Seviyesine Göre)
+  const C: string[][] = chosenOrigIndices.map(idx => filteredCombos[idx]);
+
+  // Başarı İhtimallerini Hızlı Hesapla
   const probabilities: Record<number, number> = { 15: 0, 14: 0, 13: 0, 12: 0 };
-  let count15 = 0;
-  let count14 = 0;
-  let count13 = 0;
-  let count12 = 0;
-
-  for (let j = 0; j < M; j++) {
-    let minDist = 15;
-    for (let i = 0; i < C.length; i++) {
-      const dist = getHammingDistance(filteredCombos[j], C[i]);
-      if (dist < minDist) minDist = dist;
-      if (minDist === 0) break; // Tam isabet
-    }
-    
-    if (minDist === 0) count15++;
-    if (minDist <= 1) count14++;
-    if (minDist <= 2) count13++;
-    if (minDist <= 3) count12++;
-  }
+  const chosenSet = new Set<number>(chosenCodes);
+  const count15 = chosenSet.size;
 
   if (guarantee === 14) {
     probabilities[15] = Math.min(100, parseFloat(((count15 / M) * 100).toFixed(2)));
@@ -349,11 +431,31 @@ export function generateFormula(
     probabilities[13] = 100;
     probabilities[12] = 100;
   } else if (guarantee === 13) {
+    let count14 = 0;
+    for (let j = 0; j < M; j++) {
+      if (countUncoveredNeighborsDist1(encodedAll[j], chosenSet) > 0) {
+        count14++;
+      }
+    }
     probabilities[15] = Math.min(100, parseFloat(((count15 / M) * 100).toFixed(2)));
     probabilities[14] = Math.min(100, parseFloat(((count14 / M) * 100).toFixed(2)));
     probabilities[13] = 100;
     probabilities[12] = 100;
   } else if (guarantee === 12) {
+    let count14 = 0;
+    let count13 = 0;
+    const cLen = chosenCodes.length;
+    for (let j = 0; j < M; j++) {
+      const target = encodedAll[j];
+      let minDist = 15;
+      for (let i = 0; i < cLen; i++) {
+        const dist = fastHamming(target, chosenCodes[i]);
+        if (dist < minDist) minDist = dist;
+        if (minDist <= 1) break;
+      }
+      if (minDist <= 1) count14++;
+      if (minDist <= 2) count13++;
+    }
     probabilities[15] = Math.min(100, parseFloat(((count15 / M) * 100).toFixed(2)));
     probabilities[14] = Math.min(100, parseFloat(((count14 / M) * 100).toFixed(2)));
     probabilities[13] = Math.min(100, parseFloat(((count13 / M) * 100).toFixed(2)));

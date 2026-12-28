@@ -15,14 +15,14 @@ Bu dosya, projenin mimari kararlarını, kullanıcı tercihlerini ve geliştiril
 
 ## 2. SPOR TOTO MOTORU (`/spor-toto`)
 - **Yasal Kolon Bedeli:** 10 ₺
-- **Maksimum Kupon Bütçesi (Önemli Kural):**
-  - Nesine / Spor Toto tek kupon kolon tavanı: **2.500 Kolon (25.000 ₺)**.
-  - "İddaa Oranlarına Göre Oyna" seçildiğinde `generateSmartIddaaSelections` fonksiyonu kuponu otomatik oluşturur:
-    - İlk 5 ağır favori: **Banko (Tek: 1, X veya 2)**
-    - En tahmin edilemez / yakın 2 maç: **Kapalı (1-X-2)**
-    - Kalan 8 maç: **Çifte Şans**
-    - Toplam ham kolon: $\approx 2.304$ Kolon (23.040 ₺) $\le 25.000$ ₺.
-  - Bu sayede 14 Garanti formülü 1 saniyede hesaplanır ve kuponu $\approx 30\text{--}45$ kolona (300-450 ₺) optimize eder.
+- **İddaa Oranlarına Göre Akıllı Seçim (Önemli Kural):**
+  - "İddaa Oranlarına Göre Oyna" seçildiğinde `/api/analyze-toto-odds` üzerinden Supabase `past_matches` tablosundaki benzer oranlı en güncel geçmiş maçların (%5 oransal tolerans, gerekirse %10, en fazla 1.000 güncel maç) gerçek **1 / X / 2** gerçekleşme yüzdeleri analiz edilir (yeterli geçmiş maç yoksa matematiksel ters oran yedeği kullanılır).
+  - `generateSmartIddaaSelections` fonksiyonu **25.000 ₺ ham tavan sınırı olmadan** bu veritabanı gerçekleşme yüzdelerine göre maçları otomatik sınıflandırır:
+    - Net favoriler (`favProb >= %58`): **Banko (Tek: 1, X veya 2)**
+    - Dengeli / sürprize açık maçlar (`favProb <= %41` veya fark $\le 14$): **Kapalı (1-X-2)**
+    - Diğer maçlar: **Çifte Şans**
+  - Ham seçim 25.000 ₺'yi aşabilir; yalnızca formül motorunun teknik üst sınırı (95.000 ham kombinasyon) korunur. 14G / 13G / 12G formülü uygulandığında kolon sayısı ve tutar otomatik düşer.
+  - "İddaa Oranlarına Göre Oyna" kapalıyken sistem tamamen Spor Toto oynanma yüzdelerine göre çalışır.
 - **Filtreler:**
   - "İddaa Oranlarına Göre Oyna" açıkken alt filtreler kapalı başlar (kullanıcı isterse açar).
   - "Filtreleri Kapat" butonu ile tüm alt filtreler tek tıkla pasife alınabilir.

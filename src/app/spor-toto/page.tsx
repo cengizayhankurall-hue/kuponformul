@@ -106,8 +106,17 @@ export default function HomePage() {
   const [consecutiveActive, setConsecutiveActive] = useState(false);
   const [favoriteActive, setFavoriteActive] = useState(false);
 
-  // İddaa Oran Modu (Toto halk yüzdeleri yerine İddaa maç oranlarının olasılıklarını kullanır)
+  // İddaa Oran Modu (Toto halk yüzdeleri yerine Supabase geçmiş maç veritabanındaki gerçek oran sonuçlarını kullanır)
   const [useIddaaOddsMode, setUseIddaaOddsMode] = useState(false);
+  const [loadingDbOdds, setLoadingDbOdds] = useState(false);
+  const [dbOddsAnalysis, setDbOddsAnalysis] = useState<
+    Record<number, { dbProbabilities: [number, number, number]; sampleSize: number; source: 'database' | 'math_fallback' }>
+  >({});
+  const [dbOddsSummary, setDbOddsSummary] = useState<{
+    dbMatchedMatches: number;
+    totalMatches: number;
+    totalSampleSize: number;
+  } | null>(null);
 
   const [calculating, setCalculating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -599,29 +608,144 @@ export default function HomePage() {
   };
 
   const hasIddaaOdds = matches.length > 0 && matches.some(m => m.odds && m.odds[0] && m.odds[1] && m.odds[2] && m.odds[0] !== '-' && m.odds[1] !== '-' && m.odds[2] !== '-');
+  const oddsSignature = matches.map(m => (m.odds || []).join('-')).join('|');
 
-  // İddaa Oran Modu Açma/Kapatma
-  const toggleIddaaOddsMode = () => {
-    if (!hasIddaaOdds) return;
-    const nextVal = !useIddaaOddsMode;
-    setUseIddaaOddsMode(nextVal);
-    setResults(null);
-    if (nextVal) {
-      // 1. İddaa bülten oranlarına göre 25.000 TL (2.500 Kolon) tavanlı 3 Kademeli Akıllı Toto Kuponu oluştur
-      if (matches.length > 0) {
-        const smartSelections = generateSmartIddaaSelections(matches, 2500);
-        setSelections(smartSelections);
+  // Bülten veya herhangi bir maçın İddaa oranı değiştiğinde eski DB analizini temizle;
+  // İddaa Oran Modu zaten açıksa yeni oranlar için veritabanı analizini otomatik yenile
+  useEffect(() => {
+    setDbOddsAnalysis({});
+    setDbOddsSummary(null);
+
+    if (!useIddaaOddsMode || !hasIddaaOdds || matches.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      setLoadingDbOdds(true);
+      try {
+        const res = await fetch('/api/analyze-toto-odds', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ matches }),
+        });
+        const data = await res.json();
+        if (!cancelled && data.success && Array.isArray(data.analysis)) {
+          const analysisMap: Record<number, { dbProbabilities: [number, number, number]; sampleSize: number; source: 'database' | 'math_fallback' }> = {};
+          data.analysis.forEach((item: any, idx: number) => {
+            analysisMap[idx] = {
+              dbProbabilities: item.dbProbabilities,
+              sampleSize: item.sampleSize || 0,
+              source: item.source || 'math_fallback',
+            };
+          });
+          setDbOddsAnalysis(analysisMap);
+          setDbOddsSummary(data.summary || null);
+        }
+      } catch (err) {
+        console.error('Auto refresh DB odds analysis error:', err);
+      } finally {
+        if (!cancelled) setLoadingDbOdds(false);
       }
+    })();
 
-      // 2. İddaa moduna geçildiğinde alt filtreleri serbest (kapalı) bırak, kullanıcı dilerse tek tek açabilir
-      setHomeWinsActive(false);
-      setDrawsActive(false);
-      setAwayWinsActive(false);
-      setProbabilityActive(false);
-      setConsecutiveActive(false);
-      setFavoriteActive(false);
-      setSuccessMsg("İddaa Oran Modu Aktif: 25.000 ₺ tavanlı akıllı Toto kuponu otomatik oluşturuldu.");
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oddsSignature]);
+
+  // Aktif moda göre maç olasılıklarını döndür:
+  // - İddaa Oran Modu AÇIK: Supabase geçmiş veritabanı oran analiz sonuçları (yeterli maç yoksa matematiksel yedek)
+  // - İddaa Oran Modu KAPALI: Spor Toto oynanma yüzdeleri
+  const getActiveProbs = (m: ScrapedMatch | undefined, idx: number): [number, number, number] => {
+    if (!m) return [33, 33, 34];
+    if (!useIddaaOddsMode) {
+      return m.probabilities;
+    }
+    const dbEntry = dbOddsAnalysis[idx];
+    if (dbEntry && dbEntry.dbProbabilities && dbEntry.dbProbabilities.length === 3) {
+      return dbEntry.dbProbabilities;
+    }
+    return calculateOddsProbabilities(m.odds, m.probabilities);
+  };
+
+  // İddaa Oran Modu Açma/Kapatma (Geçmiş Veritabanı Sonuçlarına Göre)
+  const toggleIddaaOddsMode = async () => {
+    if (!hasIddaaOdds || loadingDbOdds) return;
+    const nextVal = !useIddaaOddsMode;
+    setResults(null);
+    setError(null);
+
+    if (nextVal) {
+      setUseIddaaOddsMode(true);
+      setLoadingDbOdds(true);
+      setSuccessMsg("Veritabanındaki geçmiş benzer oranlı maç sonuçları analiz ediliyor...");
+
+      try {
+        let analysisMap: Record<number, { dbProbabilities: [number, number, number]; sampleSize: number; source: 'database' | 'math_fallback' }> = {};
+        let summaryInfo: { dbMatchedMatches: number; totalMatches: number; totalSampleSize: number } | null = null;
+
+        if (matches.length > 0) {
+          const res = await fetch('/api/analyze-toto-odds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ matches }),
+          });
+          const data = await res.json();
+
+          if (data.success && Array.isArray(data.analysis)) {
+            data.analysis.forEach((item: any, idx: number) => {
+              analysisMap[idx] = {
+                dbProbabilities: item.dbProbabilities,
+                sampleSize: item.sampleSize || 0,
+                source: item.source || 'math_fallback',
+              };
+            });
+            summaryInfo = data.summary || null;
+            setDbOddsAnalysis(analysisMap);
+            setDbOddsSummary(summaryInfo);
+          }
+
+          // 1. Veritabanından gelen gerçek geçmiş oran yüzdelerine göre 3 Kademeli Akıllı Toto Kuponu oluştur
+          const enrichedMatches = matches.map((m, idx) => ({
+            ...m,
+            dbProbabilities: analysisMap[idx]?.dbProbabilities,
+          }));
+          const smartSelections = generateSmartIddaaSelections(enrichedMatches);
+          setSelections(smartSelections);
+        }
+
+        // 2. İddaa moduna geçildiğinde alt filtreleri serbest (kapalı) bırak, kullanıcı dilerse tek tek açabilir
+        setHomeWinsActive(false);
+        setDrawsActive(false);
+        setAwayWinsActive(false);
+        setProbabilityActive(false);
+        setConsecutiveActive(false);
+        setFavoriteActive(false);
+
+        if (summaryInfo && summaryInfo.dbMatchedMatches > 0) {
+          setSuccessMsg(
+            `Veritabanı Oran Analizi Aktif: ${summaryInfo.dbMatchedMatches}/${summaryInfo.totalMatches} maç için toplam ${summaryInfo.totalSampleSize.toLocaleString('tr-TR')} geçmiş benzer maç analiz edildi ve seçimler oluşturuldu.`
+          );
+        } else {
+          setSuccessMsg("İddaa Oran Modu Aktif: İddaa oranlarına göre akıllı Toto seçimleri oluşturuldu. Formül uygulayarak bütçenizi optimize edebilirsiniz.");
+        }
+      } catch (err: any) {
+        console.error('DB odds analysis error:', err);
+        if (matches.length > 0) {
+          setSelections(generateSmartIddaaSelections(matches));
+        }
+        setHomeWinsActive(false);
+        setDrawsActive(false);
+        setAwayWinsActive(false);
+        setProbabilityActive(false);
+        setConsecutiveActive(false);
+        setFavoriteActive(false);
+        setSuccessMsg("İddaa Oran Modu Aktif: Veritabanı yanıtı geciktiği için oran olasılıklarıyla seçimler oluşturuldu.");
+      } finally {
+        setLoadingDbOdds(false);
+      }
     } else {
+      setUseIddaaOddsMode(false);
       setHomeWinsActive(true);
       setDrawsActive(true);
       setAwayWinsActive(true);
@@ -633,8 +757,8 @@ export default function HomePage() {
   // En yüksek olasılıklı bankoları seç
   const handleSelectBankos = () => {
     if (matches.length === 0) return;
-    const defaultSelections = matches.map((m) => {
-      const probs = useIddaaOddsMode ? calculateOddsProbabilities(m.odds, m.probabilities) : m.probabilities;
+    const defaultSelections = matches.map((m, idx) => {
+      const probs = getActiveProbs(m, idx);
       const maxIdx = probs.indexOf(Math.max(...probs));
       const outcomes = ['1', 'X', '2'];
       return [outcomes[maxIdx]];
@@ -643,11 +767,11 @@ export default function HomePage() {
     setResults(null);
   };
 
-  // Nesine / İddaa oranlarına göre ağırlıklı rastgele kupon doldur
+  // Nesine / Veritabanı oran analizine göre ağırlıklı rastgele kupon doldur
   const handleRandomFill = (mode: 1 | 2) => {
     if (matches.length === 0) return;
-    const newSels = matches.map((m) => {
-      const probs = useIddaaOddsMode ? calculateOddsProbabilities(m.odds, m.probabilities) : m.probabilities;
+    const newSels = matches.map((m, idx) => {
+      const probs = getActiveProbs(m, idx);
       
       const getRandomOutcome = () => {
         const total = probs[0] + probs[1] + probs[2];
@@ -684,6 +808,8 @@ export default function HomePage() {
     const parsed = parsePastedBulletin(pasteText);
     if (parsed.length > 0) {
       setMatches(parsed);
+      setDbOddsAnalysis({});
+      setDbOddsSummary(null);
       // Varsayılan olarak her maça en yüksek olasılıklı tahmini ata
       const defaultSelections = parsed.map((m) => {
         const probs = useIddaaOddsMode ? calculateOddsProbabilities(m.odds, m.probabilities) : m.probabilities;
@@ -698,7 +824,7 @@ export default function HomePage() {
     }
   };
 
-  // Filtreleri otomatik ayarla (Nesine/Bülten olasılıklarına göre)
+  // Filtreleri otomatik ayarla (Nesine/Veritabanı oran olasılıklarına göre)
   const handleAutoAdjustFilters = () => {
     if (!matches || matches.length === 0) {
       setError("Filtreleri otomatik ayarlamak için önce bülten verisi bulunmalıdır.");
@@ -710,8 +836,8 @@ export default function HomePage() {
     let expectedAway = 0;
     let expectedProbSum = 0;
     
-    matches.forEach(m => {
-      const probs = useIddaaOddsMode ? calculateOddsProbabilities(m.odds) : m.probabilities;
+    matches.forEach((m, idx) => {
+      const probs = getActiveProbs(m, idx);
       const pHome = probs[0] || 33;
       const pDraw = probs[1] || 33;
       const pAway = probs[2] || 34;
@@ -752,7 +878,7 @@ export default function HomePage() {
     setFavoriteActive(false);
     
     setResults(null);
-    setSuccessMsg(useIddaaOddsMode ? "Filtreler İddaa oran olasılıklarına göre otomatik ayarlandı!" : "Filtreler bülten oynanma yüzdelerine göre otomatik olarak ayarlandı!");
+    setSuccessMsg(useIddaaOddsMode ? "Filtreler veritabanı geçmiş oran analizine göre otomatik ayarlandı!" : "Filtreler bülten oynanma yüzdelerine göre otomatik olarak ayarlandı!");
     setError(null);
   };
 
@@ -788,9 +914,7 @@ export default function HomePage() {
       const matchPredictions: MatchPrediction[] = selections.map((sel, idx) => ({
         matchIndex: idx,
         selected: sel,
-        probabilities: useIddaaOddsMode
-          ? calculateOddsProbabilities(matches[idx]?.odds)
-          : (matches[idx]?.probabilities || [33, 33, 34])
+        probabilities: getActiveProbs(matches[idx], idx)
       }));
 
       const compiledFilters = {
@@ -1440,7 +1564,8 @@ export default function HomePage() {
                     <tbody className={`divide-y ${isDark ? 'divide-slate-800/30' : 'divide-slate-200/75'}`}>
                       {matches.map((match, idx) => {
                         const sel = selections[idx] || [];
-                        const matchProbs = useIddaaOddsMode ? calculateOddsProbabilities(match.odds, match.probabilities) : match.probabilities;
+                        const matchProbs = getActiveProbs(match, idx);
+                        const dbInfo = dbOddsAnalysis[idx];
                         
                         return (
                           <tr key={match.matchIndex} className={`transition text-sm ${
@@ -1450,7 +1575,15 @@ export default function HomePage() {
                             <td className={`py-1 text-center font-extrabold w-7 sm:w-12 text-xs sm:text-sm border-r ${
                               isDark ? 'text-slate-500 bg-slate-900/40 border-slate-850' : 'text-slate-500 bg-slate-100/50 border-slate-200'
                             }`}>
-                              {match.matchIndex + 1}
+                              <div>{match.matchIndex + 1}</div>
+                              {useIddaaOddsMode && dbInfo?.source === 'database' && (
+                                <div
+                                  className="text-[8px] font-bold text-amber-400/90 leading-none mt-0.5"
+                                  title={`Veritabanında benzer oranlı ${dbInfo.sampleSize} geçmiş maç analiz edildi`}
+                                >
+                                  DB:{dbInfo.sampleSize}
+                                </div>
+                              )}
                             </td>
                             
                             {/* Selection Row: [ Home Team ] [ X ] [ Away Team ] */}
@@ -1719,28 +1852,36 @@ export default function HomePage() {
                         <span className="px-1.5 py-0.5 text-[8px] font-bold rounded bg-slate-500/20 text-slate-400 border border-slate-500/30">
                           ORANLAR BEKLENİYOR
                         </span>
+                      ) : loadingDbOdds ? (
+                        <span className="px-1.5 py-0.2 text-[9px] font-black rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 animate-pulse">
+                          ANALİZ EDİLİYOR...
+                        </span>
                       ) : useIddaaOddsMode ? (
                         <span className="px-1.5 py-0.2 text-[9px] font-black rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 animate-pulse">
-                          AKTİF
+                          DB AKTİF
                         </span>
                       ) : null}
                     </div>
                     <span className="text-[10px] text-neutral-400 block leading-tight">
                       {!hasIddaaOdds 
                         ? 'Bültendeki maçların İddaa oranları açıldığında aktif olacaktır' 
-                        : (useIddaaOddsMode 
-                            ? 'İddaa maç oranlarının olasılıkları hesaplanıyor' 
-                            : 'Toto halk yüzdeleri yerine İddaa oranlarını baz alır')}
+                        : loadingDbOdds
+                          ? 'Geçmiş maç veritabanı oran analizi yapılıyor...'
+                          : (useIddaaOddsMode 
+                              ? (dbOddsSummary && dbOddsSummary.totalSampleSize > 0
+                                  ? `Veritabanı geçmiş oran sonuçları aktif (${dbOddsSummary.totalSampleSize.toLocaleString('tr-TR')} benzer maç)`
+                                  : 'Veritabanı geçmiş oran sonuçları kullanılıyor')
+                              : 'Toto yüzdeleri yerine veritabanı geçmiş oran sonuçlarını baz alır')}
                     </span>
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  disabled={!hasIddaaOdds}
+                  disabled={!hasIddaaOdds || loadingDbOdds}
                   onClick={toggleIddaaOddsMode}
                   className={`relative inline-flex h-5 w-10 shrink-0 rounded-full border border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    !hasIddaaOdds
+                    !hasIddaaOdds || loadingDbOdds
                       ? 'cursor-not-allowed opacity-30 bg-slate-700'
                       : (useIddaaOddsMode ? 'cursor-pointer bg-amber-500' : (isDark ? 'cursor-pointer bg-slate-800' : 'cursor-pointer bg-slate-300'))
                   }`}
