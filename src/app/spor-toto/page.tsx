@@ -168,6 +168,16 @@ export default function HomePage() {
   const [savingToNesine, setSavingToNesine] = useState(false);
   const [nesineSaveResult, setNesineSaveResult] = useState<{ success: boolean; message: string } | null>(null);
 
+  // İddaa.com Aktar Modal Durumları (Sunucudan VPS / Yerel + 2 Adımlı SMS + Chrome Eklentisi)
+  const [showIddaaModal, setShowIddaaModal] = useState(false);
+  const [iddaaUsername, setIddaaUsername] = useState('');
+  const [iddaaPassword, setIddaaPassword] = useState('');
+  const [iddaaSessionId, setIddaaSessionId] = useState<string>('');
+  const [iddaaSmsCode, setIddaaSmsCode] = useState('');
+  const [iddaaNeedsSms, setIddaaNeedsSms] = useState(false);
+  const [savingToIddaa, setSavingToIddaa] = useState(false);
+  const [iddaaSaveResult, setIddaaSaveResult] = useState<{ success: boolean; message: string } | null>(null);
+
   const fetchNesineCaptcha = async () => {
     try {
       setCaptchaLoading(true);
@@ -217,10 +227,110 @@ export default function HomePage() {
       return;
     }
     setError(null);
-    window.postMessage({ type: 'ST_PLAY_IDDAA_COUPON', payload: results.columns }, '*');
-    setSuccessMsg(
-      `Kupon verileri (${results.columns.length} kolon) İddaa.com için Chrome Eklentisine gönderildi! Yeni sekme açılmıyorsa eklentiyi chrome://extensions üzerinden yenileyin (v1.1.0).`
-    );
+    setIddaaSaveResult(null);
+    setIddaaNeedsSms(false);
+    setIddaaSessionId('');
+    setIddaaSmsCode('');
+    setShowIddaaModal(true);
+  };
+
+  const handleSaveToIddaaServer = async () => {
+    if (!user?.is_admin && !saveSuccess) {
+      setIddaaSaveResult({ success: false, message: 'Kuponunuzu önce sisteme kaydetmelisiniz.' });
+      return;
+    }
+    if (iddaaNeedsSms && iddaaSessionId) {
+      if (!iddaaSmsCode || iddaaSmsCode.trim().length < 4) {
+        setIddaaSaveResult({ success: false, message: 'Lütfen cep telefonunuza gelen 6 haneli aktivasyon kodunu giriniz.' });
+        return;
+      }
+      setSavingToIddaa(true);
+      setIddaaSaveResult(null);
+      try {
+        const res = await fetch('/api/iddaa/save-coupon', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: iddaaSessionId,
+            smsCode: iddaaSmsCode.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (data.success && data.status === 'saved') {
+          setIddaaNeedsSms(false);
+          setIddaaSessionId('');
+          setIddaaSmsCode('');
+          setIddaaSaveResult({
+            success: true,
+            message: data.message || 'Kuponlarınız İddaa.com hesabınıza başarıyla kaydedildi!',
+          });
+        } else {
+          setIddaaSaveResult({
+            success: false,
+            message: data.error || 'Aktivasyon kodu onaylanamadı.',
+          });
+        }
+      } catch (err: any) {
+        setIddaaSaveResult({
+          success: false,
+          message: 'Bağlantı hatası: ' + (err?.message || 'Sunucuya ulaşılamadı.'),
+        });
+      } finally {
+        setSavingToIddaa(false);
+      }
+      return;
+    }
+
+    if (!iddaaUsername || !iddaaPassword) {
+      setIddaaSaveResult({ success: false, message: 'Lütfen İddaa.com Üye No / T.C. Kimlik ve Şifrenizi giriniz.' });
+      return;
+    }
+    if (!results || !results.columns || results.columns.length === 0) {
+      setIddaaSaveResult({ success: false, message: 'Kaydedilecek kolon bulunamadı.' });
+      return;
+    }
+
+    setSavingToIddaa(true);
+    setIddaaSaveResult(null);
+
+    try {
+      const res = await fetch('/api/iddaa/save-coupon', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: iddaaUsername,
+          password: iddaaPassword,
+          columns: results.columns,
+        }),
+      });
+      const data = await res.json();
+      if (data.success && data.status === 'sms_required' && data.sessionId) {
+        setIddaaSessionId(data.sessionId);
+        setIddaaNeedsSms(true);
+        setIddaaSmsCode('');
+        setIddaaSaveResult({
+          success: true,
+          message: data.message || 'Cep telefonunuza gelen 6 haneli aktivasyon kodunu girip onaylayın.',
+        });
+      } else if (data.success) {
+        setIddaaSaveResult({
+          success: true,
+          message: data.message || 'Kuponlarınız İddaa.com hesabınıza başarıyla kaydedildi!',
+        });
+      } else {
+        setIddaaSaveResult({
+          success: false,
+          message: data.error || 'İddaa.com aktarımı başarısız oldu.',
+        });
+      }
+    } catch (err: any) {
+      setIddaaSaveResult({
+        success: false,
+        message: 'Bağlantı hatası: ' + (err?.message || 'Sunucuya ulaşılamadı.'),
+      });
+    } finally {
+      setSavingToIddaa(false);
+    }
   };
 
   const handleSaveToNesine = async () => {
@@ -2736,6 +2846,201 @@ export default function HomePage() {
               </div>
             </div>
 
+          </div>
+        </div>
+      )}
+
+      {/* İddaa.com'a Otomatik Aktar Modalı (Sunucudan VPS / Yerel + Chrome Eklentisi) */}
+      {showIddaaModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className={`border rounded-3xl max-w-md w-full p-6 space-y-5 shadow-2xl relative overflow-hidden ${
+            isDark ? 'bg-slate-900 border-slate-800 text-white' : 'bg-white border-slate-200 text-slate-900'
+          }`}>
+            <button
+              onClick={() => setShowIddaaModal(false)}
+              className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 dark:hover:text-white transition cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            {/* Başlık Barı */}
+            <div className="flex items-center gap-3">
+              <div className="px-3 py-1.5 bg-gradient-to-r from-emerald-500 to-sky-500 text-slate-950 font-black text-sm tracking-wider rounded-lg shadow-sm">
+                İDDAA.COM
+              </div>
+              <div>
+                <h3 className="font-bold text-base leading-tight">İddaa.com&apos;a Otomatik Aktar</h3>
+                <p className="text-[11px] text-slate-400">Kuponlarınız İddaa.com hesabınızdaki &quot;Kuponlarım &gt; Spor Toto&quot;ya eklenir.</p>
+              </div>
+            </div>
+
+            {/* Kupon Özeti Kartı */}
+            <div className={`p-3.5 rounded-xl border flex items-center justify-between text-xs ${
+              isDark ? 'bg-slate-950/60 border-slate-800' : 'bg-slate-50 border-slate-200'
+            }`}>
+              <div>
+                <span className="text-[10px] text-slate-400 block font-medium">Garanti</span>
+                <span className="font-bold">{guarantee}G Formül Kuponu</span>
+              </div>
+              <div className="text-center">
+                <span className="text-[10px] text-slate-400 block font-medium">Toplam Kolon</span>
+                <span className="font-bold text-sky-500">{results?.columns?.length || 0} Kolon</span>
+              </div>
+              <div className="text-right">
+                <span className="text-[10px] text-slate-400 block font-medium">Toplam Maliyet</span>
+                <span className="font-bold text-emerald-500">{((results?.columns?.length || 0) * KOLON_BEDELI).toLocaleString('tr-TR')} TL</span>
+              </div>
+            </div>
+
+            {/* Güvenli Aktarma Notu */}
+            <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-600 dark:text-emerald-400 text-[11px] flex items-start gap-2">
+              <Shield className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>Güvenli Aktarma:</strong> Kuponlarınız 4&apos;erli olarak <u>kayıtlı kupon</u> şeklinde eklenir. Bakiyenizden hemen para çekilmez; İddaa.com&apos;a girip kendiniz onaylarsınız.
+              </span>
+            </div>
+
+            {/* Giriş Formu (VPS / Sunucu Aktarımı İçin) */}
+            <div className="space-y-3">
+              <div>
+                <label className="text-[11px] font-semibold text-slate-400 block mb-1">
+                  İddaa.com Üye No / T.C. Kimlik
+                </label>
+                <input
+                  type="text"
+                  value={iddaaUsername}
+                  onChange={(e) => setIddaaUsername(e.target.value)}
+                  placeholder="Örn: 42117389"
+                  className={`w-full px-3.5 py-2.5 rounded-xl text-sm border focus:outline-none focus:border-emerald-500 transition font-medium ${
+                    isDark ? 'bg-slate-950 border-slate-800 text-white placeholder:text-slate-600' : 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400'
+                  }`}
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-slate-400 block mb-1">
+                  İddaa.com Şifresi
+                </label>
+                <input
+                  type="password"
+                  value={iddaaPassword}
+                  disabled={iddaaNeedsSms}
+                  onChange={(e) => setIddaaPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className={`w-full px-3.5 py-2.5 rounded-xl text-sm border focus:outline-none focus:border-emerald-500 transition font-medium disabled:opacity-60 ${
+                    isDark ? 'bg-slate-950 border-slate-800 text-white placeholder:text-slate-600' : 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400'
+                  }`}
+                />
+              </div>
+
+              {iddaaNeedsSms && (
+                <div className="p-3.5 rounded-2xl bg-sky-500/10 border-2 border-sky-500/40 space-y-2">
+                  <label className="text-xs font-black text-sky-400 block">
+                    📱 SMS Aktivasyon Kodu (6 Haneli)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={iddaaSmsCode}
+                    onChange={(e) => setIddaaSmsCode(e.target.value.replace(/\D/g, ''))}
+                    onKeyDown={(e) => e.key === 'Enter' && handleSaveToIddaaServer()}
+                    placeholder="Örn: 123456"
+                    autoFocus
+                    className={`w-full px-4 py-3 rounded-xl text-lg tracking-[0.35em] text-center font-black border-2 focus:outline-none focus:border-emerald-400 transition ${
+                      isDark ? 'bg-slate-950 border-sky-500/50 text-emerald-400 placeholder:text-slate-600 placeholder:tracking-normal placeholder:text-xs' : 'bg-white border-sky-300 text-slate-900 placeholder:text-slate-400 placeholder:tracking-normal placeholder:text-xs'
+                    }`}
+                  />
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>Telefonunuza gelen kodu 3 dakika içinde girin.</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIddaaNeedsSms(false);
+                        setIddaaSessionId('');
+                        setIddaaSmsCode('');
+                        setIddaaSaveResult(null);
+                      }}
+                      className="text-sky-400 hover:underline font-bold cursor-pointer"
+                    >
+                      Sıfırla
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Sonuç Bildirimi */}
+            {iddaaSaveResult && (
+              <div className={`p-3 rounded-xl text-xs font-medium border flex items-start gap-2 ${
+                iddaaSaveResult.success
+                  ? 'bg-green-500/10 border-green-500/30 text-green-500'
+                  : 'bg-red-500/10 border-red-500/30 text-red-500'
+              }`}>
+                {iddaaSaveResult.success ? <Check className="w-4 h-4 shrink-0 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />}
+                <div className="flex-1">
+                  <span>{iddaaSaveResult.message}</span>
+                  {iddaaSaveResult.success && !iddaaNeedsSms && (
+                    <a
+                      href="https://www.iddaa.com/spor-toto"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-sky-400 font-bold underline mt-1.5 block hover:text-sky-300"
+                    >
+                      İddaa.com Spor Toto Sayfasına Git <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Butonlar */}
+            <div className="space-y-3 pt-1">
+              <button
+                onClick={handleSaveToIddaaServer}
+                disabled={savingToIddaa || (!user?.is_admin && !saveSuccess)}
+                className="w-full py-3 bg-gradient-to-r from-emerald-500 to-sky-500 hover:from-emerald-400 hover:to-sky-400 text-slate-950 font-black text-sm rounded-xl shadow-lg shadow-emerald-500/20 transition disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {savingToIddaa ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>{iddaaNeedsSms ? 'Kod Onaylanıyor ve Kaydediliyor...' : "İddaa.com'a Bağlanılıyor..."}</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-4 h-4" />
+                    <span>{iddaaNeedsSms ? 'Aktivasyon Kodunu Onayla ve Kaydet' : 'Şifre ile Sunucudan Kaydet'}</span>
+                  </>
+                )}
+              </button>
+
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-center space-y-2">
+                <button
+                  type="button"
+                  disabled={!user?.is_admin && !saveSuccess}
+                  onClick={() => {
+                    if (!user?.is_admin && !saveSuccess) {
+                      setIddaaSaveResult({
+                        success: false,
+                        message: "İddaa.com'a aktarmak için önce kuponunuzu sisteme kaydetmelisiniz."
+                      });
+                      return;
+                    }
+                    if (results && results.columns) {
+                      window.postMessage({ type: 'ST_PLAY_IDDAA_COUPON', payload: results.columns }, '*');
+                      setIddaaSaveResult({
+                        success: true,
+                        message: "Kupon verileri Chrome Eklentisine gönderildi! Yeni İddaa.com sekmesi açılıyor ve kuponlar otomatik kaydediliyor."
+                      });
+                    }
+                  }}
+                  className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-sky-400 font-bold text-xs rounded-xl border border-sky-500/30 transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Sparkles className="w-4 h-4 text-sky-400" />
+                  <span>Chrome Eklentisi ile Tek Tıkla İddaa.com&apos;a Gönder</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
