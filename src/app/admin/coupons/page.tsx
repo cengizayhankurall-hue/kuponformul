@@ -175,14 +175,6 @@ export default function AdminCouponsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRound]);
 
-  const toggleManualOutcome = (idx: number, val: '1' | 'X' | '2') => {
-    setOutcomes((prev) => {
-      const next = [...prev];
-      next[idx] = next[idx] === val ? null : val;
-      return next;
-    });
-  };
-
   const playedCount = useMemo(() => outcomes.filter((o) => o !== null).length, [outcomes]);
 
   // Seçili haftanın kuponlarını kolon kolon gerçek sonuçlara göre puanla
@@ -613,20 +605,16 @@ export default function AdminCouponsPage() {
                         <span className="ml-1.5 text-[10px] font-bold text-emerald-400">({m.score})</span>
                       )}
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {(['1', 'X', '2'] as const).map((opt) => (
-                        <button
-                          key={opt}
-                          onClick={() => toggleManualOutcome(idx, opt)}
-                          className={`w-6 h-6 rounded-md text-[11px] font-black transition cursor-pointer ${
-                            cur === opt
-                              ? 'bg-emerald-500 text-black shadow'
-                              : 'bg-neutral-800 text-neutral-400 hover:bg-neutral-700 hover:text-white'
-                          }`}
-                        >
-                          {opt}
-                        </button>
-                      ))}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {cur ? (
+                        <span className="px-2.5 py-1 rounded-md text-[11px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                          MS: {cur}
+                        </span>
+                      ) : (
+                        <span className="px-2 py-1 rounded-md text-[10px] font-semibold bg-neutral-800/80 text-neutral-500 border border-neutral-800">
+                          Bekliyor
+                        </span>
+                      )}
                     </div>
                   </div>
                 );

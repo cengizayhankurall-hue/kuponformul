@@ -117,7 +117,13 @@ export async function GET(request: Request) {
 
           // Skor biçimlendirme
           let scoreStr = null;
-          if (m.match?.score) {
+          if (
+            m.match?.score &&
+            m.match.score.homeCurrent !== null &&
+            m.match.score.homeCurrent !== undefined &&
+            m.match.score.awayCurrent !== null &&
+            m.match.score.awayCurrent !== undefined
+          ) {
             scoreStr = `${m.match.score.homeCurrent} - ${m.match.score.awayCurrent}`;
           }
 
