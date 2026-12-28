@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { supabase, dbService } from '@/lib/supabase';
-import { ShieldAlert, Users, Radio, ArrowLeft, Database } from 'lucide-react';
+import { ShieldAlert, Users, Radio, ArrowLeft, Database, Trophy } from 'lucide-react';
 import Link from 'next/link';
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
@@ -88,6 +88,16 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           >
             <Users className="h-4 w-4 md:h-5 md:w-5" />
             <span className="font-medium">Üyeler</span>
+          </Link>
+
+          <Link 
+            href="/admin/coupons" 
+            className={`flex items-center space-x-2 md:space-x-3 px-3 md:px-4 py-2 md:py-3 rounded-xl whitespace-nowrap text-xs md:text-sm transition ${
+              pathname === '/admin/coupons' ? 'bg-amber-500/10 text-amber-400 font-bold border border-amber-500/20' : 'text-neutral-400 hover:bg-neutral-800 hover:text-white'
+            }`}
+          >
+            <Trophy className="h-4 w-4 md:h-5 md:w-5" />
+            <span className="font-medium">Kuponlar & Kazananlar</span>
           </Link>
           
           <Link 

@@ -912,6 +912,25 @@ export const dbService = {
     return await supabase!.from('profiles').select('*').order('created_at', { ascending: false });
   },
 
+  getAllSavedCoupons: async () => {
+    if (isMockMode) {
+      return { data: [], error: null };
+    }
+    return await supabase!
+      .from('saved_coupons')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(2000);
+  },
+
+  updateCouponPayoutTier: async (couponId: string, payoutTierWon: number | null) => {
+    if (isMockMode || !supabase) return { error: null };
+    return await supabase
+      .from('saved_coupons')
+      .update({ payout_tier_won: payoutTierWon })
+      .eq('id', couponId);
+  },
+
   getActiveNews: async (page?: string) => {
     if (isMockMode) return { data: [], error: null };
     let query = supabase!.from('news_announcements')

@@ -189,6 +189,14 @@ export default function HomePage() {
   };
 
   const handleOpenNesineModal = () => {
+    if (!user?.is_admin && !saveSuccess) {
+      setError(
+        !user
+          ? "Nesine'ye aktarmak için önce giriş yapıp kuponunuzu kaydetmelisiniz."
+          : "Nesine'ye aktarmak için önce 'Kuponu Kaydet' butonuna basarak kuponunuzu kaydetmelisiniz."
+      );
+      return;
+    }
     setShowNesineModal(true);
     setNesineSaveResult(null);
     setNesineCaptcha('');
@@ -196,6 +204,10 @@ export default function HomePage() {
   };
 
   const handleSaveToNesine = async () => {
+    if (!user?.is_admin && !saveSuccess) {
+      setNesineSaveResult({ success: false, message: "Kuponunuzu önce sisteme kaydetmelisiniz." });
+      return;
+    }
     if (!nesineUsername || !nesinePassword) {
       setNesineSaveResult({ success: false, message: 'Lütfen Nesine Üye No / T.C. Kimlik ve Şifrenizi giriniz.' });
       return;
@@ -282,11 +294,16 @@ export default function HomePage() {
         if (supabase) {
           const { data: { session } } = await supabase.auth.getSession();
           if (session && session.user) {
+            let isAdmin = false;
+            if (dbService && dbService.checkIsAdmin) {
+              isAdmin = await dbService.checkIsAdmin(session.user.id);
+            }
             setUser({
               id: session.user.id,
               email: session.user.email!,
               full_name: session.user.user_metadata?.full_name || 'Kullanıcı',
-              phone: session.user.user_metadata?.phone || ''
+              phone: session.user.user_metadata?.phone || '',
+              is_admin: isAdmin
             });
             setIsPremium(true); // Ücretsiz sınırsız erişim
           }
@@ -311,6 +328,13 @@ export default function HomePage() {
     }
     loadRounds();
   }, []);
+
+  // Yeni seçim/filtre değişikliğiyle sonuçlar sıfırlandığında kayıt durumunu da sıfırla
+  useEffect(() => {
+    if (!results) {
+      setSaveSuccess(false);
+    }
+  }, [results]);
 
   // YZ Asistanı için anlık context'i güncelle
   useEffect(() => {
@@ -2351,7 +2375,9 @@ export default function HomePage() {
                   className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                     saveSuccess 
                       ? (isDark ? 'bg-green-500/20 text-green-400 border-green-500/30' : 'bg-green-50 text-green-700 border-green-200')
-                      : (isDark ? 'bg-[#1e293b]/50 hover:bg-[#1e293b] text-sky-400 border-sky-500/20 hover:border-sky-500/50' : 'bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200 hover:border-sky-300')
+                      : (isDark
+                          ? `bg-[#1e293b]/50 hover:bg-[#1e293b] text-sky-400 border-sky-500/20 hover:border-sky-500/50 ${results && results.columns.length > 0 && !user?.is_admin && user ? 'ring-1 ring-sky-400/60' : ''}`
+                          : `bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200 hover:border-sky-300 ${results && results.columns.length > 0 && !user?.is_admin && user ? 'ring-1 ring-sky-400/60' : ''}`)
                   }`}
                 >
                   {saveSuccess ? <Check className="h-4 w-4" /> : <Save className="h-4 w-4" />}
@@ -2360,17 +2386,43 @@ export default function HomePage() {
                 
                 <button
                   onClick={handleOpenNesineModal}
-                  disabled={!results || results.columns.length === 0}
-                  className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer ${
+                  disabled={!results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
+                  title={!user?.is_admin && !saveSuccess ? "Nesine'ye aktarmak için önce kuponunuzu kaydedin" : "Nesine'ye Aktar"}
+                  className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                     isDark
                       ? 'border-yellow-500/50 bg-gradient-to-r from-yellow-500/10 to-orange-500/10 hover:from-yellow-500/20 hover:to-orange-500/20 text-yellow-400'
                       : 'border-yellow-300 bg-gradient-to-r from-yellow-50 to-orange-50 hover:from-yellow-100 hover:to-orange-100 text-orange-600'
                   }`}
                 >
-                  <Play className="h-4 w-4" />
-                  <span>Nesine'ye Aktar</span>
+                  {!user?.is_admin && !saveSuccess ? <Lock className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                  <span>Nesine&apos;ye Aktar</span>
                 </button>
               </div>
+
+              {results && results.columns.length > 0 && !user?.is_admin && !saveSuccess && (
+                <div className={`p-2.5 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                  isDark
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                }`}>
+                  <div className="flex items-center gap-1.5">
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {user
+                        ? "Nesine'ye aktarmak için önce Kuponu Kaydet butonuna tıklayın."
+                        : "Nesine'ye aktarmak için önce giriş yapıp kuponunuzu kaydedin."}
+                    </span>
+                  </div>
+                  {!user && (
+                    <Link
+                      href="/auth"
+                      className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-bold text-[10px] transition"
+                    >
+                      Giriş Yap
+                    </Link>
+                  )}
+                </div>
+              )}
             </div>
 
           </div>
@@ -2625,7 +2677,15 @@ export default function HomePage() {
               <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-center space-y-2">
                 <button
                   type="button"
+                  disabled={!user?.is_admin && !saveSuccess}
                   onClick={() => {
+                    if (!user?.is_admin && !saveSuccess) {
+                      setNesineSaveResult({
+                        success: false,
+                        message: "Nesine'ye aktarmak için önce kuponunuzu sisteme kaydetmelisiniz."
+                      });
+                      return;
+                    }
                     if (results && results.columns) {
                       window.postMessage({ type: "ST_PLAY_COUPON", payload: results.columns }, "*");
                       setNesineSaveResult({
@@ -2634,7 +2694,7 @@ export default function HomePage() {
                       });
                     }
                   }}
-                  className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-yellow-400 font-bold text-xs rounded-xl border border-yellow-500/30 transition flex items-center justify-center gap-2 cursor-pointer"
+                  className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-yellow-400 font-bold text-xs rounded-xl border border-yellow-500/30 transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Sparkles className="w-4 h-4 text-yellow-400" />
                   <span>Chrome Eklentisi ile Tek Tıkla Nesine'ye Gönder</span>
