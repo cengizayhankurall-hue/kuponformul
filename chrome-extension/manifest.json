@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ST Formül - Otomatik Oynama",
-  "version": "1.0.0",
-  "description": "ST Formül üzerinden hesaplanan Spor Toto kuponlarını Nesine.com'a otomatik aktarır.",
+  "version": "1.1.0",
+  "description": "ST Formül üzerinden hesaplanan Spor Toto kuponlarını Nesine.com ve İddaa.com'a otomatik aktarır.",
   "permissions": [
     "storage",
     "tabs"
@@ -19,7 +19,8 @@
         "<all_urls>"
       ],
       "exclude_matches": [
-        "*://*.nesine.com/*"
+        "*://*.nesine.com/*",
+        "*://*.iddaa.com/*"
       ],
       "js": ["content_injector.js"],
       "run_at": "document_idle"
@@ -29,6 +30,13 @@
         "*://*.nesine.com/*"
       ],
       "js": ["content_nesine.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://*.iddaa.com/*"
+      ],
+      "js": ["content_iddaa.js"],
       "run_at": "document_idle"
     }
   ],

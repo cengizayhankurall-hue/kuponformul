@@ -19,10 +19,10 @@ window.addEventListener("message", function(event) {
     return;
   }
 
-  // 1. Kupon Oynatma Mesajı
+  // 1. Kupon Oynatma Mesajı (Nesine)
   if (event.data.type === "ST_PLAY_COUPON") {
     const couponData = event.data.payload;
-    logDebug("Web sayfasından kupon oynatma verisi alındı. Kolon sayısı: " + (couponData ? couponData.length : 0));
+    logDebug("Web sayfasından Nesine kupon oynatma verisi alındı. Kolon sayısı: " + (couponData ? couponData.length : 0));
 
     chrome.runtime.sendMessage({ action: "PLAY_ON_NESINE", data: couponData }, (response) => {
       if (response && response.success) {
@@ -30,6 +30,22 @@ window.addEventListener("message", function(event) {
         window.postMessage({ type: "ST_COUPON_SENT_SUCCESS" }, "*");
       } else {
         logDebug("PLAY_ON_NESINE yanıtı başarısız veya tanımsız.");
+      }
+    });
+  }
+
+  // 1B. Kupon Oynatma Mesajı (İddaa.com)
+  if (event.data.type === "ST_PLAY_IDDAA_COUPON") {
+    const couponData = event.data.payload;
+    logDebug("Web sayfasından İddaa.com kupon aktarım verisi alındı. Kolon sayısı: " + (couponData ? couponData.length : 0));
+
+    chrome.runtime.sendMessage({ action: "PLAY_ON_IDDAA", data: couponData }, (response) => {
+      if (response && response.success) {
+        logDebug("PLAY_ON_IDDAA yanıtı başarılı.");
+        window.postMessage({ type: "ST_IDDAA_COUPON_SENT_SUCCESS" }, "*");
+      } else {
+        logDebug("PLAY_ON_IDDAA yanıtı başarısız veya tanımsız.");
+        window.postMessage({ type: "ST_IDDAA_COUPON_SENT_ERROR", error: response ? response.error : "Bilinmeyen hata" }, "*");
       }
     });
   }

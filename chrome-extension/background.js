@@ -42,6 +42,32 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true; 
   }
 
+  if (request.action === "PLAY_ON_IDDAA") {
+    const cols = Array.isArray(request.data) ? request.data : [];
+    logDebug("PLAY_ON_IDDAA aksiyonu tetiklendi. Kolon sayısı: " + cols.length);
+
+    const now = new Date();
+    const day = String(now.getDate()).padStart(2, '0');
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const hours = String(now.getHours()).padStart(2, '0');
+    const minutes = String(now.getMinutes()).padStart(2, '0');
+    const runSuffix = `${day}${month}_${hours}${minutes}`;
+
+    chrome.storage.local.set({
+      stformul_iddaa_pending_coupon: cols,
+      stformul_iddaa_total_columns: cols.length,
+      stformul_iddaa_done_columns: 0,
+      stformul_iddaa_run_suffix: runSuffix
+    }, () => {
+      logDebug("İddaa.com kupon verisi hafızaya yazıldı. Suffix: " + runSuffix);
+      chrome.tabs.create({ url: "https://www.iddaa.com/spor-toto?stt_play=true" }, (tab) => {
+        logDebug("Yeni İddaa.com Spor Toto sekmesi açıldı. Sekme ID: " + tab.id);
+        sendResponse({ success: true });
+      });
+    });
+    return true;
+  }
+
   if (request.action === "GET_RATES") {
     logDebug("GET_RATES aksiyonu tetiklendi. Aktif sekme açılıyor (yüklenmesi garanti olsun diye)...");
     chrome.tabs.create({ url: "https://www.nesine.com/sportoto", active: false }, (tab) => {

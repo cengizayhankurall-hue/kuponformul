@@ -203,6 +203,26 @@ export default function HomePage() {
     fetchNesineCaptcha();
   };
 
+  const handleTransferToIddaa = () => {
+    if (!user?.is_admin && !saveSuccess) {
+      setError(
+        !user
+          ? "İddaa.com'a aktarmak için önce giriş yapıp kuponunuzu kaydetmelisiniz."
+          : "İddaa.com'a aktarmak için önce 'Kuponu Kaydet' butonuna basarak kuponunuzu kaydetmelisiniz."
+      );
+      return;
+    }
+    if (!results || !results.columns || results.columns.length === 0) {
+      setError('Aktarılacak kupon bulunamadı. Lütfen önce formülü uygulayın.');
+      return;
+    }
+    setError(null);
+    window.postMessage({ type: 'ST_PLAY_IDDAA_COUPON', payload: results.columns }, '*');
+    setSuccessMsg(
+      `Kupon verileri (${results.columns.length} kolon) İddaa.com için Chrome Eklentisine gönderildi! Yeni sekme açılmıyorsa eklentiyi chrome://extensions üzerinden yenileyin (v1.1.0).`
+    );
+  };
+
   const handleSaveToNesine = async () => {
     if (!user?.is_admin && !saveSuccess) {
       setNesineSaveResult({ success: false, message: "Kuponunuzu önce sisteme kaydetmelisiniz." });
@@ -2368,22 +2388,22 @@ export default function HomePage() {
                 </button>
               </div>
 
+              <button
+                onClick={handleSaveCoupon}
+                disabled={!results || results.columns.length === 0 || savingCoupon || saveSuccess}
+                className={`w-full flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                  saveSuccess 
+                    ? (isDark ? 'bg-green-500/20 text-green-400 border-green-500/30' : 'bg-green-50 text-green-700 border-green-200')
+                    : (isDark
+                        ? `bg-[#1e293b]/50 hover:bg-[#1e293b] text-sky-400 border-sky-500/20 hover:border-sky-500/50 ${results && results.columns.length > 0 && !user?.is_admin && user ? 'ring-1 ring-sky-400/60' : ''}`
+                        : `bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200 hover:border-sky-300 ${results && results.columns.length > 0 && !user?.is_admin && user ? 'ring-1 ring-sky-400/60' : ''}`)
+                }`}
+              >
+                {saveSuccess ? <Check className="h-4 w-4" /> : <Save className="h-4 w-4" />}
+                <span>{savingCoupon ? 'Kaydediliyor...' : (saveSuccess ? 'Kupon Kaydedildi' : 'Kuponu Kaydet')}</span>
+              </button>
+
               <div className="flex gap-2 w-full">
-                <button
-                  onClick={handleSaveCoupon}
-                  disabled={!results || results.columns.length === 0 || savingCoupon || saveSuccess}
-                  className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
-                    saveSuccess 
-                      ? (isDark ? 'bg-green-500/20 text-green-400 border-green-500/30' : 'bg-green-50 text-green-700 border-green-200')
-                      : (isDark
-                          ? `bg-[#1e293b]/50 hover:bg-[#1e293b] text-sky-400 border-sky-500/20 hover:border-sky-500/50 ${results && results.columns.length > 0 && !user?.is_admin && user ? 'ring-1 ring-sky-400/60' : ''}`
-                          : `bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200 hover:border-sky-300 ${results && results.columns.length > 0 && !user?.is_admin && user ? 'ring-1 ring-sky-400/60' : ''}`)
-                  }`}
-                >
-                  {saveSuccess ? <Check className="h-4 w-4" /> : <Save className="h-4 w-4" />}
-                  <span>{savingCoupon ? 'Kaydediliyor...' : (saveSuccess ? 'Kaydedildi' : 'Kuponu Kaydet')}</span>
-                </button>
-                
                 <button
                   onClick={handleOpenNesineModal}
                   disabled={!results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
@@ -2397,6 +2417,20 @@ export default function HomePage() {
                   {!user?.is_admin && !saveSuccess ? <Lock className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                   <span>Nesine&apos;ye Aktar</span>
                 </button>
+
+                <button
+                  onClick={handleTransferToIddaa}
+                  disabled={!results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
+                  title={!user?.is_admin && !saveSuccess ? "İddaa.com'a aktarmak için önce kuponunuzu kaydedin" : "İddaa.com'a Aktar (Chrome Eklentisi)"}
+                  className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                    isDark
+                      ? 'border-sky-500/50 bg-gradient-to-r from-sky-500/10 to-cyan-500/10 hover:from-sky-500/20 hover:to-cyan-500/20 text-sky-400'
+                      : 'border-sky-300 bg-gradient-to-r from-sky-50 to-cyan-50 hover:from-sky-100 hover:to-cyan-100 text-sky-700'
+                  }`}
+                >
+                  {!user?.is_admin && !saveSuccess ? <Lock className="h-4 w-4" /> : <ExternalLink className="h-4 w-4" />}
+                  <span>İddaa.com&apos;a Aktar</span>
+                </button>
               </div>
 
               {results && results.columns.length > 0 && !user?.is_admin && !saveSuccess && (
@@ -2409,8 +2443,8 @@ export default function HomePage() {
                     <Lock className="h-3.5 w-3.5 shrink-0" />
                     <span>
                       {user
-                        ? "Nesine'ye aktarmak için önce Kuponu Kaydet butonuna tıklayın."
-                        : "Nesine'ye aktarmak için önce giriş yapıp kuponunuzu kaydedin."}
+                        ? "Nesine veya İddaa.com'a aktarmak için önce Kuponu Kaydet butonuna tıklayın."
+                        : "Nesine veya İddaa.com'a aktarmak için önce giriş yapıp kuponunuzu kaydedin."}
                     </span>
                   </div>
                   {!user && (
