@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { Sparkles, Trophy, BrainCircuit, Target, ArrowRight, Zap, TrendingUp, Cpu, Activity, BarChart2, Sun, Moon } from 'lucide-react';
+import { SHOW_IDDAA } from '@/lib/siteConfig';
 
 export default function LandingPage() {
   const [theme, setTheme] = useState<'dark' | 'light'>('light');
@@ -76,21 +77,29 @@ export default function LandingPage() {
           
           <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-black tracking-tight leading-tight px-2">
             <span className={isDark ? "text-transparent bg-clip-text bg-gradient-to-r from-white via-neutral-100 to-neutral-400" : "text-slate-900"}>
-              Yapay Zeka Destekli
+              {SHOW_IDDAA ? 'Yapay Zeka Destekli' : 'Akıllı Spor Toto'}
             </span>
             <br />
             <span className={`text-transparent bg-clip-text bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 ${isDark ? 'drop-shadow-[0_0_30px_rgba(56,189,248,0.3)]' : ''}`}>
-              Tahmin & Analiz Platformu
+              {SHOW_IDDAA ? 'Tahmin & Analiz Platformu' : 'Formül & Filtreleme Platformu'}
             </span>
           </h1>
           
           <p className={`text-base sm:text-lg md:text-xl font-medium max-w-2xl mx-auto leading-relaxed pt-2 px-4 ${isDark ? 'text-neutral-300' : 'text-slate-600'}`}>
-            Spor Toto formülleriyle maliyetinizi optimize edin, <span className={isDark ? "text-white font-bold" : "text-slate-900 font-bold"}>50.000 maçlık</span> İddaa veritabanıyla kazanma şansınızı zirveye taşıyın.
+            {SHOW_IDDAA ? (
+              <>
+                Spor Toto formülleriyle maliyetinizi optimize edin, <span className={isDark ? "text-white font-bold" : "text-slate-900 font-bold"}>50.000 maçlık</span> İddaa veritabanıyla kazanma şansınızı zirveye taşıyın.
+              </>
+            ) : (
+              <>
+                Spor Toto formülleri ve akıllı filtrelerle kupon maliyetinizi <span className={isDark ? "text-white font-bold" : "text-slate-900 font-bold"}>%90&apos;a kadar</span> optimize edin, 14 ve 13 garantili kuponlarla kazanma şansınızı zirveye taşıyın.
+              </>
+            )}
           </p>
         </div>
 
         {/* Portals Grid */}
-        <div className="flex flex-col lg:flex-row gap-6 lg:gap-8 max-w-5xl mx-auto px-2">
+        <div className={`flex flex-col lg:flex-row gap-6 lg:gap-8 mx-auto px-2 ${SHOW_IDDAA ? 'max-w-5xl' : 'max-w-xl'}`}>
           
           {/* Spor Toto Card */}
           <Link href="/spor-toto" className="group relative block flex-1 w-full min-w-0">
@@ -155,6 +164,7 @@ export default function LandingPage() {
           </Link>
 
           {/* Iddaa AI Card */}
+          {SHOW_IDDAA && (
           <Link href="/iddaa" className="group relative block flex-1 w-full min-w-0 mt-6 lg:mt-0">
             {isDark && <div className="absolute -inset-0.5 bg-gradient-to-r from-indigo-400 to-purple-600 rounded-3xl blur opacity-20 group-hover:opacity-60 transition duration-500" />}
             
@@ -217,18 +227,27 @@ export default function LandingPage() {
               </div>
             </div>
           </Link>
+          )}
 
         </div>
         
         {/* Stats Section */}
         <div className={`mt-12 sm:mt-16 lg:mt-20 border-t pt-8 flex flex-wrap justify-center gap-6 sm:gap-10 md:gap-24 opacity-80 ${isDark ? 'border-neutral-800/50' : 'border-slate-200'}`}>
           <div className="text-center px-4">
-            <div className={`text-3xl sm:text-4xl font-black mb-1 ${isDark ? 'text-transparent bg-clip-text bg-gradient-to-r from-white to-neutral-400' : 'text-slate-800'}`}>50K+</div>
-            <div className={`text-xs sm:text-sm font-medium uppercase tracking-wider ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>Analiz Edilen Maç</div>
+            <div className={`text-3xl sm:text-4xl font-black mb-1 ${isDark ? 'text-transparent bg-clip-text bg-gradient-to-r from-white to-neutral-400' : 'text-slate-800'}`}>
+              {SHOW_IDDAA ? '50K+' : '15 Maç'}
+            </div>
+            <div className={`text-xs sm:text-sm font-medium uppercase tracking-wider ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+              {SHOW_IDDAA ? 'Analiz Edilen Maç' : 'Haftalık Resmi Bülten'}
+            </div>
           </div>
           <div className="text-center px-4">
-            <div className="text-3xl sm:text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-blue-500 mb-1">%85</div>
-            <div className={`text-xs sm:text-sm font-medium uppercase tracking-wider ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>Ortalama Başarı</div>
+            <div className="text-3xl sm:text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-blue-500 mb-1">
+              {SHOW_IDDAA ? '%85' : '%90'}
+            </div>
+            <div className={`text-xs sm:text-sm font-medium uppercase tracking-wider ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+              {SHOW_IDDAA ? 'Ortalama Başarı' : 'Maliyet Tasarrufu'}
+            </div>
           </div>
           <div className="text-center px-4">
             <div className={`text-3xl sm:text-4xl font-black mb-1 ${isDark ? 'text-transparent bg-clip-text bg-gradient-to-r from-white to-neutral-400' : 'text-slate-800'}`}>15/15</div>

@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Bot, X, Send, Sparkles, RefreshCw, MessageSquare, ChevronDown } from 'lucide-react';
 import { usePathname } from 'next/navigation';
+import { SHOW_IDDAA } from '@/lib/siteConfig';
 
 interface Message {
   id: string;
@@ -13,7 +14,7 @@ interface Message {
 
 export default function AIChatBot() {
   const pathname = usePathname();
-  const isSporToto = pathname?.includes('/spor-toto');
+  const isSporToto = !SHOW_IDDAA || pathname?.includes('/spor-toto');
 
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState<Message[]>([
@@ -224,27 +225,55 @@ export default function AIChatBot() {
 
           {/* Quick Suggestions Chips */}
           <div className="px-4 py-2 bg-slate-950/40 border-t border-slate-800/60 flex gap-2 overflow-x-auto no-scrollbar">
-            <button
-              onClick={() => handleSendMessage('Günün en banko maçı hangisi?')}
-              disabled={loading}
-              className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
-            >
-              🎯 Günün Bankoları
-            </button>
-            <button
-              onClick={() => handleSendMessage('Hangi maçlarda KG VAR beklentisi yüksek?')}
-              disabled={loading}
-              className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
-            >
-              ⚽ KG VAR Maçları
-            </button>
-            <button
-              onClick={() => handleSendMessage('Hangi maçta 2.5 ÜST beklentisi var?')}
-              disabled={loading}
-              className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
-            >
-              🔥 2.5 ÜST Maçlar
-            </button>
+            {isSporToto ? (
+              <>
+                <button
+                  onClick={() => handleSendMessage('Bu haftanın en banko Spor Toto maçları hangileri?')}
+                  disabled={loading}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
+                >
+                  🎯 Haftanın Bankoları
+                </button>
+                <button
+                  onClick={() => handleSendMessage('Bu hafta hangi maçlarda sürpriz ihtimali yüksek?')}
+                  disabled={loading}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
+                >
+                  ⚡ Sürpriz Adayları
+                </button>
+                <button
+                  onClick={() => handleSendMessage('14 Garanti formülü bütçeyi nasıl düşürür?')}
+                  disabled={loading}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
+                >
+                  🧮 14 Garanti Nedir?
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  onClick={() => handleSendMessage('Günün en banko maçı hangisi?')}
+                  disabled={loading}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
+                >
+                  🎯 Günün Bankoları
+                </button>
+                <button
+                  onClick={() => handleSendMessage('Hangi maçlarda KG VAR beklentisi yüksek?')}
+                  disabled={loading}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
+                >
+                  ⚽ KG VAR Maçları
+                </button>
+                <button
+                  onClick={() => handleSendMessage('Hangi maçta 2.5 ÜST beklentisi var?')}
+                  disabled={loading}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 hover:text-emerald-400 border border-slate-700/50 transition"
+                >
+                  🔥 2.5 ÜST Maçlar
+                </button>
+              </>
+            )}
           </div>
 
           {/* Input Area */}

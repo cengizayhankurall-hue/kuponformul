@@ -4,6 +4,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { isMockMode, mockService, UserProfile, Subscription, supabase, dbService } from '@/lib/supabase';
+import { SHOW_IDDAA } from '@/lib/siteConfig';
 import { 
   Award, 
   User, 
@@ -151,62 +152,66 @@ export default function Navbar() {
               Spor Toto Formül
             </Link>
 
-            <Link
-              href="/iddaa"
-              className={`px-3 py-2 rounded-xl text-xs lg:text-sm font-semibold transition whitespace-nowrap ${
-                pathname === '/iddaa' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
-              }`}
-            >
-              İddaa & AI
-            </Link>
+            {SHOW_IDDAA && (
+              <>
+                <Link
+                  href="/iddaa"
+                  className={`px-3 py-2 rounded-xl text-xs lg:text-sm font-semibold transition whitespace-nowrap ${
+                    pathname === '/iddaa' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
+                  }`}
+                >
+                  İddaa & AI
+                </Link>
 
-            {/* Analiz Motorları Dropdown */}
-            <div className="relative" ref={dropdownRef}>
-              <button
-                onClick={() => setAnalysisOpen(!analysisOpen)}
-                className={`px-3 py-2 rounded-xl text-xs lg:text-sm font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                  isAnalysisActive
-                    ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30 font-bold'
-                    : 'text-neutral-300 hover:text-white hover:bg-neutral-900'
-                }`}
-              >
-                <span>⚡ Analiz Motorları</span>
-                <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${analysisOpen ? 'rotate-180' : ''}`} />
-              </button>
+                {/* Analiz Motorları Dropdown */}
+                <div className="relative" ref={dropdownRef}>
+                  <button
+                    onClick={() => setAnalysisOpen(!analysisOpen)}
+                    className={`px-3 py-2 rounded-xl text-xs lg:text-sm font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      isAnalysisActive
+                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30 font-bold'
+                        : 'text-neutral-300 hover:text-white hover:bg-neutral-900'
+                    }`}
+                  >
+                    <span>⚡ Analiz Motorları</span>
+                    <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${analysisOpen ? 'rotate-180' : ''}`} />
+                  </button>
 
-              {analysisOpen && (
-                <div className="absolute left-0 mt-2 w-72 rounded-2xl bg-neutral-900 border border-neutral-800 p-2 shadow-2xl z-50 animate-in fade-in zoom-in-95 duration-150">
-                  <div className="text-[10px] font-black uppercase text-neutral-500 px-3 py-1.5">
-                    Özel Analiz Araçları
-                  </div>
-                  {analysisTools.map((tool) => {
-                    const isActive = pathname === tool.href;
-                    return (
-                      <Link
-                        key={tool.href}
-                        href={tool.href}
-                        onClick={() => setAnalysisOpen(false)}
-                        className={`flex flex-col p-2.5 rounded-xl transition ${
-                          isActive
-                            ? 'bg-neutral-800 text-white border border-neutral-700/50'
-                            : 'text-neutral-300 hover:bg-neutral-800/60 hover:text-white'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between text-xs font-bold">
-                          <span>{tool.name}</span>
-                          {tool.isNew && (
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                              YENİ
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[11px] text-neutral-500 mt-0.5">{tool.desc}</span>
-                      </Link>
-                    );
-                  })}
+                  {analysisOpen && (
+                    <div className="absolute left-0 mt-2 w-72 rounded-2xl bg-neutral-900 border border-neutral-800 p-2 shadow-2xl z-50 animate-in fade-in zoom-in-95 duration-150">
+                      <div className="text-[10px] font-black uppercase text-neutral-500 px-3 py-1.5">
+                        Özel Analiz Araçları
+                      </div>
+                      {analysisTools.map((tool) => {
+                        const isActive = pathname === tool.href;
+                        return (
+                          <Link
+                            key={tool.href}
+                            href={tool.href}
+                            onClick={() => setAnalysisOpen(false)}
+                            className={`flex flex-col p-2.5 rounded-xl transition ${
+                              isActive
+                                ? 'bg-neutral-800 text-white border border-neutral-700/50'
+                                : 'text-neutral-300 hover:bg-neutral-800/60 hover:text-white'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-xs font-bold">
+                              <span>{tool.name}</span>
+                              {tool.isNew && (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                                  YENİ
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[11px] text-neutral-500 mt-0.5">{tool.desc}</span>
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </>
+            )}
 
             {user && (
               <>
@@ -338,31 +343,35 @@ export default function Navbar() {
               Spor Toto Formül
             </Link>
 
-            <Link
-              href="/iddaa"
-              onClick={() => setIsOpen(false)}
-              className={`block px-3 py-2 rounded-xl text-sm font-semibold transition ${
-                pathname === '/iddaa' ? 'bg-neutral-900 text-white' : 'text-neutral-400 hover:bg-neutral-900 hover:text-white'
-              }`}
-            >
-              İddaa & AI
-            </Link>
-
-            <div className="pt-2 pb-1">
-              <div className="text-[10px] font-black uppercase text-amber-400 px-3 mb-1">Analiz Motorları</div>
-              {analysisTools.map(tool => (
+            {SHOW_IDDAA && (
+              <>
                 <Link
-                  key={tool.href}
-                  href={tool.href}
+                  href="/iddaa"
                   onClick={() => setIsOpen(false)}
                   className={`block px-3 py-2 rounded-xl text-sm font-semibold transition ${
-                    pathname === tool.href ? 'bg-amber-500/20 text-amber-400 font-bold' : 'text-neutral-400 hover:bg-neutral-900 hover:text-white'
+                    pathname === '/iddaa' ? 'bg-neutral-900 text-white' : 'text-neutral-400 hover:bg-neutral-900 hover:text-white'
                   }`}
                 >
-                  {tool.name}
+                  İddaa & AI
                 </Link>
-              ))}
-            </div>
+
+                <div className="pt-2 pb-1">
+                  <div className="text-[10px] font-black uppercase text-amber-400 px-3 mb-1">Analiz Motorları</div>
+                  {analysisTools.map(tool => (
+                    <Link
+                      key={tool.href}
+                      href={tool.href}
+                      onClick={() => setIsOpen(false)}
+                      className={`block px-3 py-2 rounded-xl text-sm font-semibold transition ${
+                        pathname === tool.href ? 'bg-amber-500/20 text-amber-400 font-bold' : 'text-neutral-400 hover:bg-neutral-900 hover:text-white'
+                      }`}
+                    >
+                      {tool.name}
+                    </Link>
+                  ))}
+                </div>
+              </>
+            )}
 
             {user && (
               <Link

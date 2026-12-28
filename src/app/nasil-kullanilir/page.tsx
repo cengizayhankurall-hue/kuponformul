@@ -3,6 +3,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { Target, Filter, TrendingDown, Sparkles, CheckCircle2 } from 'lucide-react';
+import { SHOW_IDDAA } from '@/lib/siteConfig';
 
 export default function NasilKullanilirPage() {
   return (
@@ -12,7 +13,9 @@ export default function NasilKullanilirPage() {
           Platform Nasıl Çalışır?
         </h1>
         <p className="text-lg text-slate-500 dark:text-slate-400 max-w-2xl mx-auto">
-          Spor Toto'da matematiksel formüllerle maliyet düşürmenin ve İddaa'da Yapay Zeka ile kazanma şansınızı artırmanın en modern yolu.
+          {SHOW_IDDAA
+            ? "Spor Toto'da matematiksel formüllerle maliyet düşürmenin ve İddaa'da Yapay Zeka ile kazanma şansınızı artırmanın en modern yolu."
+            : "Spor Toto'da matematiksel formüller ve akıllı filtrelerle kupon maliyetinizi düşürmenin en modern yolu."}
         </p>
       </div>
 
@@ -111,6 +114,7 @@ export default function NasilKullanilirPage() {
         </section>
 
         {/* İddaa Yapay Zeka */}
+        {SHOW_IDDAA && (
         <section className="bg-white dark:bg-[#1e293b]/50 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 md:p-8 shadow-sm">
           <div className="flex items-center gap-3 mb-6">
             <div className="p-3 bg-purple-100 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400 rounded-xl">
@@ -155,14 +159,17 @@ export default function NasilKullanilirPage() {
             </ul>
           </div>
         </section>
+        )}
 
         <div className="pt-4 text-center flex flex-col sm:flex-row items-center justify-center gap-4">
           <Link href="/spor-toto" className="w-full sm:w-auto inline-flex items-center justify-center px-8 py-4 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-black rounded-xl shadow-lg hover:shadow-sky-500/25 transition-all transform hover:-translate-y-1">
             Spor Toto Oyna
           </Link>
-          <Link href="/iddaa" className="w-full sm:w-auto inline-flex items-center justify-center px-8 py-4 bg-gradient-to-r from-purple-500 to-fuchsia-600 hover:from-purple-400 hover:to-fuchsia-500 text-white font-black rounded-xl shadow-lg hover:shadow-purple-500/25 transition-all transform hover:-translate-y-1">
-            Yapay Zeka Analizleri
-          </Link>
+          {SHOW_IDDAA && (
+            <Link href="/iddaa" className="w-full sm:w-auto inline-flex items-center justify-center px-8 py-4 bg-gradient-to-r from-purple-500 to-fuchsia-600 hover:from-purple-400 hover:to-fuchsia-500 text-white font-black rounded-xl shadow-lg hover:shadow-purple-500/25 transition-all transform hover:-translate-y-1">
+              Yapay Zeka Analizleri
+            </Link>
+          )}
         </div>
       </div>
     </div>

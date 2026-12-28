@@ -6,6 +6,7 @@ import { isMockMode, mockService, supabase, UserProfile, Subscription, DEFAULT_P
 import { User, Award, Calendar, CreditCard, ArrowRight, ShieldCheck, ShieldAlert, UserX, Trash2, Ticket, Play, Calculator, Layers, CheckSquare, Square } from 'lucide-react';
 import Link from 'next/link';
 import { dbService } from '@/lib/supabase';
+import { SHOW_IDDAA } from '@/lib/siteConfig';
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -39,9 +40,11 @@ export default function DashboardPage() {
             const userCoupons = await dbService.getSavedCoupons(session.user.id);
             if (userCoupons.data) setCoupons(userCoupons.data);
 
-            await dbService.evaluateIddaaCoupons(session.user.id);
-            const iddaa = await dbService.getIddaaSavedCoupons(session.user.id);
-            if (iddaa.data) setIddaaCoupons(iddaa.data);
+            if (SHOW_IDDAA) {
+              await dbService.evaluateIddaaCoupons(session.user.id);
+              const iddaa = await dbService.getIddaaSavedCoupons(session.user.id);
+              if (iddaa.data) setIddaaCoupons(iddaa.data);
+            }
           } else {
             // Giriş yapılmadıysa login sayfasına yolla
             router.push('/auth');
@@ -60,9 +63,11 @@ export default function DashboardPage() {
             const userCoupons = await dbService.getSavedCoupons(session.user.id);
             if (userCoupons.data) setCoupons(userCoupons.data);
 
-            await dbService.evaluateIddaaCoupons(session.user.id);
-            const iddaa = await dbService.getIddaaSavedCoupons(session.user.id);
-            if (iddaa.data) setIddaaCoupons(iddaa.data);
+            if (SHOW_IDDAA) {
+              await dbService.evaluateIddaaCoupons(session.user.id);
+              const iddaa = await dbService.getIddaaSavedCoupons(session.user.id);
+              if (iddaa.data) setIddaaCoupons(iddaa.data);
+            }
           } else {
             router.push('/auth');
           }
@@ -298,7 +303,7 @@ export default function DashboardPage() {
           </div>
           
           <Link
-            href="/"
+            href={SHOW_IDDAA ? '/' : '/spor-toto'}
             className="inline-flex items-center space-x-2 py-2.5 px-5 bg-green-500 hover:bg-green-400 text-black font-semibold rounded-xl text-sm transition"
           >
             <span>Kupon Hazırla</span>
@@ -351,10 +356,12 @@ export default function DashboardPage() {
               <Ticket className="h-5 w-5 text-sky-400" />
               Kaydedilen Kuponlarım
             </h2>
-            <div className="flex bg-neutral-950 p-1 rounded-lg border border-neutral-800">
-              <button onClick={() => setActiveCouponTab('toto')} className={`px-4 py-1.5 rounded-md text-sm font-bold transition ${activeCouponTab === 'toto' ? 'bg-sky-500 text-white' : 'text-neutral-400 hover:text-white'}`}>Toto</button>
-              <button onClick={() => setActiveCouponTab('iddaa')} className={`px-4 py-1.5 rounded-md text-sm font-bold transition ${activeCouponTab === 'iddaa' ? 'bg-emerald-500 text-white' : 'text-neutral-400 hover:text-white'}`}>İddaa</button>
-            </div>
+            {SHOW_IDDAA && (
+              <div className="flex bg-neutral-950 p-1 rounded-lg border border-neutral-800">
+                <button onClick={() => setActiveCouponTab('toto')} className={`px-4 py-1.5 rounded-md text-sm font-bold transition ${activeCouponTab === 'toto' ? 'bg-sky-500 text-white' : 'text-neutral-400 hover:text-white'}`}>Toto</button>
+                <button onClick={() => setActiveCouponTab('iddaa')} className={`px-4 py-1.5 rounded-md text-sm font-bold transition ${activeCouponTab === 'iddaa' ? 'bg-emerald-500 text-white' : 'text-neutral-400 hover:text-white'}`}>İddaa</button>
+              </div>
+            )}
           </div>
 
           {/* Toplu İşlem Toolbar (Hem Toto hem İddaa için) */}

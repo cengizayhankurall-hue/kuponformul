@@ -4,6 +4,7 @@ import './globals.css';
 import Navbar from '@/components/Navbar';
 import AIChatBot from '@/components/AIChatBot';
 import Link from 'next/link';
+import { SHOW_IDDAA } from '@/lib/siteConfig';
 
 const geistSans = Geist({
   variable: '--font-geist-sans',
@@ -16,7 +17,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'Kupon Formülü - Spor Toto Akıllı Formül ve İddaa Yapay Zeka Platformu',
+  title: SHOW_IDDAA
+    ? 'Kupon Formülü - Spor Toto Akıllı Formül ve İddaa Yapay Zeka Platformu'
+    : 'Kupon Formülü - Spor Toto Akıllı Formül ve Filtreleme Platformu',
   description: 'Spor Toto kupon maliyetini en aza indiren 14-13-12 garantili formül ve gelişmiş filtreleme yazılımı.',
 };
 
