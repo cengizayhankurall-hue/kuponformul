@@ -15,8 +15,8 @@ export default function GizlilikPolitikasiPage() {
         <section>
           <h2 className="text-xl font-bold text-sky-600 dark:text-sky-400 mb-3">1. Bilgilerin Toplanması</h2>
           <p>
-            Kupon Formülü'nü kullandığınızda, size hizmet sunabilmek amacıyla yalnızca temel kişisel verilerinizi (örn: e-posta, isim) 
-            ve uygulama içindeki tercihlerinizi (örn: kaydedilen kuponlar) topluyoruz. Cihaz bilgisi veya IP adresi gibi verilerinizi kaydetmiyoruz.
+            Kupon Formülü&apos;nü kullandığınızda, size hizmet sunabilmek amacıyla yalnızca temel hesap verilerinizi (ör. ad, soyad, e-posta), 
+            oturum güvenliği kayıtlarını ve uygulama içindeki Spor Toto tercihlerinizi (ör. kaydedilen kuponlar, seçilen garanti seviyeleri) işliyoruz.
           </p>
         </section>
 
