@@ -1,14 +1,22 @@
 process.env.AWS_EXECUTION_ENV = 'AWS_Lambda_nodejs20.x';
 
 import { NextResponse } from 'next/server';
-import { getNesineCaptchaSession } from '@/lib/nesineBot';
+import { getNesineCaptchaSession, prewarmNesineSession, refreshNesineCaptchaSession } from '@/lib/nesineBot';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    const data = await getNesineCaptchaSession();
+    const { searchParams } = new URL(request.url);
+    if (searchParams.get('prewarm') === '1') {
+      prewarmNesineSession();
+      return NextResponse.json({ success: true, prewarming: true });
+    }
+    const existingSessionId = searchParams.get('sessionId') || undefined;
+    const data = existingSessionId
+      ? await refreshNesineCaptchaSession(existingSessionId)
+      : await getNesineCaptchaSession();
     return NextResponse.json({
       success: true,
       sessionId: data.sessionId,

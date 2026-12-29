@@ -161,7 +161,7 @@ async function ensureServerlessChromium(): Promise<string> {
 }
 
 async function launchBrowser(): Promise<Browser> {
-  const isVercel = !!process.env.VERCEL || !!process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NODE_ENV === 'production';
+  const isVercel = !!process.env.VERCEL || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
 
   if (isVercel) {
     const tmpDir = os.tmpdir();
@@ -232,6 +232,12 @@ async function launchBrowser(): Promise<Browser> {
         '--no-sandbox',
         '--disable-setuid-sandbox',
         '--disable-blink-features=AutomationControlled',
+        '--disable-extensions',
+        '--disable-default-apps',
+        '--disable-sync',
+        '--no-first-run',
+        '--disable-background-networking',
+        '--disable-gpu',
         '--window-size=1280,800'
       ]
     });
@@ -244,18 +250,47 @@ if (!(globalThis as any).__nesineSessions) {
 }
 const sessions: Map<string, SessionEntry> = (globalThis as any).__nesineSessions;
 
-// Clean up old sessions (> 5 mins)
-setInterval(async () => {
-  const now = Date.now();
-  for (const [id, entry] of sessions.entries()) {
-    if (now - entry.createdAt > 300000) {
-      try { await entry.browser.close(); } catch (e) {}
-      sessions.delete(id);
-    }
-  }
-}, 30000);
+interface PrewarmSlot {
+  sessionId: string;
+  captchaImage: string;
+  createdAt: number;
+}
 
-export async function getNesineCaptchaSession(): Promise<{ sessionId: string; captchaImage: string }> {
+if (!(globalThis as any).__nesinePrewarmState) {
+  (globalThis as any).__nesinePrewarmState = {
+    ready: null as PrewarmSlot | null,
+    inFlight: null as Promise<{ sessionId: string; captchaImage: string }> | null
+  };
+}
+const prewarmState: {
+  ready: PrewarmSlot | null;
+  inFlight: Promise<{ sessionId: string; captchaImage: string }> | null;
+} = (globalThis as any).__nesinePrewarmState;
+
+// Clean up old sessions (> 5 mins)
+if (!(globalThis as any).__nesineCleanupStarted) {
+  (globalThis as any).__nesineCleanupStarted = true;
+  setInterval(async () => {
+    const now = Date.now();
+    if (prewarmState.ready && now - prewarmState.ready.createdAt > 180000) {
+      const staleId = prewarmState.ready.sessionId;
+      prewarmState.ready = null;
+      const staleEntry = sessions.get(staleId);
+      if (staleEntry) {
+        try { await staleEntry.browser.close(); } catch (e) {}
+        sessions.delete(staleId);
+      }
+    }
+    for (const [id, entry] of sessions.entries()) {
+      if (now - entry.createdAt > 300000) {
+        try { await entry.browser.close(); } catch (e) {}
+        sessions.delete(id);
+      }
+    }
+  }, 30000);
+}
+
+async function createFreshNesineCaptchaSession(): Promise<{ sessionId: string; captchaImage: string }> {
   const sessionId = crypto.randomUUID();
 
   const browser = await launchBrowser();
@@ -269,18 +304,28 @@ export async function getNesineCaptchaSession(): Promise<{ sessionId: string; ca
     });
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
 
-    // Block non-essential heavy resources to load super fast
+    // Block non-essential heavy resources to load super fast.
+    // While fetching the initial homepage captcha, also skip decorative banner images (captcha is inline base64).
+    let captchaPhase = true;
     await page.setRequestInterception(true);
     page.on('request', (req) => {
       const type = req.resourceType();
       const url = req.url();
+      const lowerUrl = url.toLowerCase();
       if (
-        url.includes('google-analytics') ||
-        url.includes('clarity') ||
-        url.includes('facebook') ||
-        url.includes('hotjar') ||
+        lowerUrl.includes('google-analytics') ||
+        lowerUrl.includes('googletagmanager') ||
+        lowerUrl.includes('doubleclick') ||
+        lowerUrl.includes('googlesyndication') ||
+        lowerUrl.includes('clarity') ||
+        lowerUrl.includes('facebook') ||
+        lowerUrl.includes('hotjar') ||
+        lowerUrl.includes('onesignal') ||
+        lowerUrl.includes('criteo') ||
+        lowerUrl.includes('adform') ||
         type === 'media' ||
-        type === 'font'
+        type === 'font' ||
+        (captchaPhase && type === 'image' && !lowerUrl.includes('captcha') && !lowerUrl.startsWith('data:'))
       ) {
         req.abort();
       } else {
@@ -289,44 +334,56 @@ export async function getNesineCaptchaSession(): Promise<{ sessionId: string; ca
     });
 
     await page.goto('https://www.nesine.com', { waitUntil: 'domcontentloaded', timeout: 20000 });
-    await new Promise(r => setTimeout(r, 1500));
+    await new Promise(r => setTimeout(r, 200));
 
-    // Dismiss any cookie banners if present
-    await page.evaluate(() => {
-      const cookieBtns = Array.from(document.querySelectorAll('button, a')) as HTMLElement[];
-      const acceptBtn = cookieBtns.find(b => {
-        const t = (b.innerText || '').trim().toLowerCase();
-        return t.includes('kabul') || t.includes('izin ver') || t.includes('tamam');
-      });
-      if (acceptBtn) acceptBtn.click();
-    });
-
-    // Poll to click 'Giriş Yap' link in header until login modal opens and captcha appears
+    // Poll to click 'Giriş Yap' ONCE (skip clicking if login modal is already open!) until captcha appears
     let captchaSrc: string | null = null;
-    for (let i = 0; i < 30; i++) {
-      await page.evaluate(() => {
-        const headerEls = Array.from(document.querySelectorAll('header *'));
-        const loginEl = headerEls.find(el =>
-          ((el as HTMLElement).innerText?.trim() === 'Giriş Yap' || (el as HTMLElement).textContent?.trim() === 'Giriş Yap')
-          && el.children.length === 0
-        ) || Array.from(document.querySelectorAll('a, button')).find(el => (el as HTMLElement).innerText?.trim() === 'Giriş Yap');
-        if (loginEl) (loginEl as HTMLElement).click();
-      });
-
-      await new Promise(r => setTimeout(r, 300));
-
-      captchaSrc = await page.evaluate(() => {
+    for (let i = 0; i < 60; i++) {
+      const state = await page.evaluate((attempt: number) => {
         const imgs = Array.from(document.querySelectorAll('img'));
         const c = imgs.find(img =>
           img.src &&
           (img.src.startsWith('data:image/jpeg') || img.src.startsWith('data:image/png') || img.src.startsWith('data:image/jpg')) &&
           !img.src.includes('svg')
         );
-        return c ? c.src : null;
-      });
+        if (c) return { captcha: c.src, modalOpen: true };
 
-      if (captchaSrc) break;
+        if (attempt === 0 || attempt === 6) {
+          const cookieBtns = Array.from(document.querySelectorAll('button, a')) as HTMLElement[];
+          const acceptBtn = cookieBtns.find(b => {
+            const t = (b.innerText || '').trim().toLowerCase();
+            return t.includes('kabul') || t.includes('izin ver');
+          });
+          if (acceptBtn) acceptBtn.click();
+        }
+
+        // Do NOT re-click "Giriş Yap" if login modal (password input) is already visible!
+        const passInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(el => {
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && (el as HTMLElement).offsetWidth > 0;
+        });
+        if (passInputs.length > 0) {
+          return { captcha: null, modalOpen: true };
+        }
+
+        const headerEls = Array.from(document.querySelectorAll('header *'));
+        const loginEl = headerEls.find(el =>
+          ((el as HTMLElement).innerText?.trim() === 'Giriş Yap' || (el as HTMLElement).textContent?.trim() === 'Giriş Yap')
+          && el.children.length === 0
+        ) || Array.from(document.querySelectorAll('a, button')).find(el => (el as HTMLElement).innerText?.trim() === 'Giriş Yap');
+        if (loginEl) (loginEl as HTMLElement).click();
+        return { captcha: null, modalOpen: false };
+      }, i);
+
+      if (state.captcha) {
+        captchaSrc = state.captcha;
+        break;
+      }
+
+      await new Promise(r => setTimeout(r, 150));
     }
+
+    captchaPhase = false;
 
     if (!captchaSrc) {
       throw new Error('Nesine güvenlik kodu (Captcha) alımı zaman aşımına uğradı. Lütfen "Yenile" butonuna basarak tekrar deneyin.');
@@ -341,6 +398,187 @@ export async function getNesineCaptchaSession(): Promise<{ sessionId: string; ca
     try { await browser.close(); } catch (e) {}
     throw err;
   }
+}
+
+export function prewarmNesineSession(): void {
+  // Never prewarm in serverless environments (Vercel / AWS Lambda)
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) return;
+  if (prewarmState.inFlight) return;
+  if (prewarmState.ready && Date.now() - prewarmState.ready.createdAt < 150000) {
+    const existing = sessions.get(prewarmState.ready.sessionId);
+    if (existing && existing.browser.connected) return;
+    prewarmState.ready = null;
+  }
+
+  console.log('[NesineBot] Pre-warming anonymous Nesine captcha session in background...');
+  const p = createFreshNesineCaptchaSession()
+    .then(res => {
+      prewarmState.ready = {
+        sessionId: res.sessionId,
+        captchaImage: res.captchaImage,
+        createdAt: Date.now()
+      };
+      return res;
+    })
+    .catch(err => {
+      console.warn('[NesineBot] Pre-warm failed (will launch on demand):', err?.message || err);
+      throw err;
+    })
+    .finally(() => {
+      if (prewarmState.inFlight === p) {
+        prewarmState.inFlight = null;
+      }
+    });
+
+  prewarmState.inFlight = p;
+  // Prevent unhandled rejection warning if no caller awaits it
+  p.catch(() => {});
+}
+
+export async function getNesineCaptchaSession(): Promise<{ sessionId: string; captchaImage: string }> {
+  // 1. If a pre-warmed anonymous session is already ready, claim it exclusively in ~10ms!
+  if (prewarmState.ready) {
+    const claimed = prewarmState.ready;
+    prewarmState.ready = null;
+    const entry = sessions.get(claimed.sessionId);
+    if (entry && entry.browser.connected && Date.now() - claimed.createdAt < 180000) {
+      entry.createdAt = Date.now();
+      console.log(`[NesineBot] Claimed pre-warmed session ${claimed.sessionId} instantly!`);
+      return { sessionId: claimed.sessionId, captchaImage: claimed.captchaImage };
+    }
+    if (entry) {
+      sessions.delete(claimed.sessionId);
+      try { await entry.browser.close(); } catch {}
+    }
+  }
+
+  // 2. If a pre-warm is currently in flight, await it instead of launching a second Chrome!
+  if (prewarmState.inFlight) {
+    const inflight = prewarmState.inFlight;
+    prewarmState.inFlight = null;
+    try {
+      const res = await inflight;
+      const readyAfterWait = prewarmState.ready as PrewarmSlot | null;
+      if (readyAfterWait && readyAfterWait.sessionId === res.sessionId) {
+        prewarmState.ready = null;
+      }
+      const entry = sessions.get(res.sessionId);
+      if (entry && entry.browser.connected) {
+        entry.createdAt = Date.now();
+        console.log(`[NesineBot] Claimed in-flight pre-warmed session ${res.sessionId}`);
+        return res;
+      }
+    } catch {
+      // Fall through to fresh launch
+    }
+  }
+
+  // 3. Otherwise launch fresh
+  return createFreshNesineCaptchaSession();
+}
+
+export async function refreshNesineCaptchaSession(existingSessionId?: string): Promise<{ sessionId: string; captchaImage: string }> {
+  if (!existingSessionId) {
+    return getNesineCaptchaSession();
+  }
+
+  const entry = sessions.get(existingSessionId);
+  if (!entry) {
+    return getNesineCaptchaSession();
+  }
+
+  try {
+    const { page } = entry;
+    const prevSrc = await page.evaluate(() => {
+      const imgs = Array.from(document.querySelectorAll('img'));
+      const c = imgs.find(img =>
+        img.src &&
+        (img.src.startsWith('data:image/jpeg') || img.src.startsWith('data:image/png') || img.src.startsWith('data:image/jpg')) &&
+        !img.src.includes('svg')
+      );
+      return c ? c.src : null;
+    });
+
+    if (prevSrc) {
+      const clicked = await page.evaluate(() => {
+        const imgs = Array.from(document.querySelectorAll('img'));
+        const c = imgs.find(img =>
+          img.src &&
+          (img.src.startsWith('data:image/jpeg') || img.src.startsWith('data:image/png') || img.src.startsWith('data:image/jpg')) &&
+          !img.src.includes('svg')
+        );
+        if (!c) return false;
+
+        // Look for a refresh button/icon in the captcha container or parent chain
+        let container: HTMLElement | null = c.parentElement;
+        for (let depth = 0; depth < 3 && container; depth++) {
+          const candidates = Array.from(container.querySelectorAll('button, a, i, span, svg')) as HTMLElement[];
+          const refreshBtn = candidates.find(el => {
+            if (el === (c as any)) return false;
+            const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+            const title = (el.getAttribute('title') || el.getAttribute('aria-label') || '').toLowerCase();
+            const txt = (el.innerText || '').trim().toLowerCase();
+            return (
+              cls.includes('refresh') ||
+              cls.includes('reload') ||
+              cls.includes('renew') ||
+              cls.includes('sync') ||
+              title.includes('yenile') ||
+              txt.includes('yenile')
+            );
+          });
+          if (refreshBtn) {
+            (refreshBtn.closest('button, a') as HTMLElement || refreshBtn).click();
+            return true;
+          }
+
+          // Fallback: any visible button/a sibling right next to the captcha image
+          const siblingBtn = Array.from(container.querySelectorAll('button, a')).find(el => {
+            const rect = el.getBoundingClientRect();
+            const txt = ((el as HTMLElement).innerText || '').trim().toLowerCase();
+            return rect.width > 0 && rect.height > 0 && !txt.includes('giriş') && !txt.includes('üye');
+          }) as HTMLElement | undefined;
+          if (siblingBtn) {
+            siblingBtn.click();
+            return true;
+          }
+
+          container = container.parentElement;
+        }
+
+        // Last resort: clicking the captcha image itself refreshes on some builds
+        (c as HTMLElement).click();
+        return true;
+      });
+
+      if (clicked) {
+        for (let i = 0; i < 20; i++) {
+          await new Promise(r => setTimeout(r, 150));
+          const newSrc = await page.evaluate(() => {
+            const imgs = Array.from(document.querySelectorAll('img'));
+            const c = imgs.find(img =>
+              img.src &&
+              (img.src.startsWith('data:image/jpeg') || img.src.startsWith('data:image/png') || img.src.startsWith('data:image/jpg')) &&
+              !img.src.includes('svg')
+            );
+            return c ? c.src : null;
+          });
+          if (newSrc && newSrc !== prevSrc) {
+            entry.createdAt = Date.now();
+            console.log(`[NesineBot] Fast-refreshed captcha in existing session ${existingSessionId}`);
+            return { sessionId: existingSessionId, captchaImage: newSrc };
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[NesineBot] Fast captcha refresh fallback to new session:', e);
+  }
+
+  // Fallback: close stale session and open a fresh one
+  sessions.delete(existingSessionId);
+  try { await entry.browser.close(); } catch {}
+  return getNesineCaptchaSession();
 }
 
 export async function saveNesineCouponWithSession(
@@ -495,13 +733,19 @@ export async function saveNesineCouponWithSession(
 
     await page.goto('https://www.nesine.com/sportoto', { waitUntil: 'domcontentloaded', timeout: 25000 });
 
-    // Wait for Spor Toto checkboxes to load
-    let sportotoReady = false;
-    for (let i = 0; i < 40; i++) {
-      sportotoReady = await page.evaluate(() => !!document.getElementById('m-c-0-0-0'));
-      if (sportotoReady) break;
-      await new Promise(r => setTimeout(r, 250));
-    }
+    const waitForSportotoGrid = async () => {
+      for (let i = 0; i < 40; i++) {
+        const ready = await page.evaluate(() => !!document.getElementById('m-c-0-0-0'));
+        if (ready) {
+          await new Promise(r => setTimeout(r, 600));
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 250));
+      }
+      return false;
+    };
+
+    const sportotoReady = await waitForSportotoGrid();
 
     if (!sportotoReady) {
       throw new Error('Spor Toto sayfası yüklenemedi. Lütfen tekrar deneyin.');
@@ -519,6 +763,13 @@ export async function saveNesineCouponWithSession(
 
       // 1. Bulk Clear & Fill checkboxes in a single page.evaluate call
       await page.evaluate((batch: string[][]) => {
+        // Dismiss any initial popup/info modal before interacting
+        const modalBtns = Array.from(document.querySelectorAll('button, a')).filter(btn => {
+          const t = ((btn as HTMLElement).innerText || '').trim().toLowerCase();
+          return t === 'tamam' || t === 'kapat' || t === 'vazgeç';
+        }) as HTMLElement[];
+        modalBtns.forEach(btn => btn.click());
+
         // Clear all checked
         const checked = Array.from(document.querySelectorAll('input[type="checkbox"][id^="m-c-"]:checked')) as HTMLInputElement[];
         checked.forEach(c => c.click());
@@ -541,20 +792,13 @@ export async function saveNesineCouponWithSession(
             }
           }
         }
-
-        // Dismiss any initial modal
-        const modalBtns = Array.from(document.querySelectorAll('button, a')).filter(btn => {
-          const t = ((btn as HTMLElement).innerText || '').trim().toLowerCase();
-          return t === 'tamam' || t === 'kapat' || t === 'vazgeç';
-        }) as HTMLElement[];
-        modalBtns.forEach(btn => btn.click());
       }, currentBatch);
 
-      await new Promise(r => setTimeout(r, 200));
+      await new Promise(r => setTimeout(r, 450));
 
-      // 2. Click Disk/Save button to open modal
+      // 2. Click Disk/Save button to open "Kupon Adı" modal
       let modalOpened = false;
-      for (let attempt = 1; attempt <= 15; attempt++) {
+      for (let attempt = 1; attempt <= 20; attempt++) {
         modalOpened = await page.evaluate(() => {
           const isVisible = (el: Element) => {
             const style = window.getComputedStyle(el);
@@ -573,11 +817,15 @@ export async function saveNesineCouponWithSession(
           const allElements = Array.from(document.querySelectorAll('button, a, div, span, i, svg')) as HTMLElement[];
           const visibleEls = allElements.filter(isVisible);
 
-          const titleBtn = visibleEls.find(b => 
-            (b.getAttribute('title') || '').toLowerCase().includes('kaydet') || 
+          const titleBtn = visibleEls.find(b =>
+            (b.getAttribute('title') || '').toLowerCase().includes('kaydet') ||
             (b.getAttribute('aria-label') || '').toLowerCase().includes('kaydet')
           );
-          if (titleBtn) { titleBtn.click(); return false; }
+          if (titleBtn) {
+            titleBtn.scrollIntoView({ block: 'center' });
+            titleBtn.click();
+            return false;
+          }
 
           const saveIcon = visibleEls.find(b => {
             const cls = typeof b.className === 'string' ? b.className.toLowerCase() : '';
@@ -585,7 +833,18 @@ export async function saveNesineCouponWithSession(
           });
           if (saveIcon) {
             const clickable = saveIcon.closest('button, a, div') as HTMLElement || saveIcon;
+            clickable.scrollIntoView({ block: 'center' });
             clickable.click();
+            return false;
+          }
+
+          // Exact proven fallback from Chrome extension: button immediately before "Hemen Oyna"
+          const visibleBtns = Array.from(document.querySelectorAll('a, button')).filter(isVisible) as HTMLElement[];
+          const playIndex = visibleBtns.findIndex(b => (b.innerText || '').trim().toLowerCase() === 'hemen oyna');
+          if (playIndex >= 1) {
+            const diskBtn = visibleBtns[playIndex - 1];
+            diskBtn.scrollIntoView({ block: 'center' });
+            diskBtn.click();
             return false;
           }
 
@@ -593,13 +852,17 @@ export async function saveNesineCouponWithSession(
           if (playBtn && playBtn.parentElement) {
             const siblings = Array.from(playBtn.parentElement.querySelectorAll('button, a')) as HTMLElement[];
             const disk = siblings.find(s => s !== playBtn);
-            if (disk) { disk.click(); return false; }
+            if (disk) {
+              disk.scrollIntoView({ block: 'center' });
+              disk.click();
+              return false;
+            }
           }
           return false;
         });
 
         if (modalOpened) break;
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 350));
       }
 
       if (!modalOpened) {
@@ -608,8 +871,11 @@ export async function saveNesineCouponWithSession(
 
       // 3. Set up listener for Save response
       const saveResponsePromise = page.waitForResponse(
-        res => (res.url().includes('SavedCoupon') || res.url().includes('Save')) && res.request().method() === 'POST',
-        { timeout: 6000 }
+        res => {
+          const u = res.url().toLowerCase();
+          return res.request().method() === 'POST' && (u.includes('savedcoupon') || u.includes('save') || u.includes('sportoto'));
+        },
+        { timeout: 8000 }
       ).catch(() => null);
 
       // 4. Fill Coupon Name & Click Kaydet
@@ -628,15 +894,16 @@ export async function saveNesineCouponWithSession(
           if (i.type === 'hidden' || i.type === 'checkbox' || i.type === 'radio') return false;
           return isVisible(i);
         }) as HTMLInputElement[];
-        
+
         if (modalInputs.length === 0) return false;
-        const nameInput = modalInputs.find(i => 
-          (i.placeholder || '').toLowerCase().includes('kupon') || 
+        const nameInput = modalInputs.find(i =>
+          (i.placeholder || '').toLowerCase().includes('kupon') ||
           (i.placeholder || '').toLowerCase().includes('ad') ||
           (i.getAttribute('name') || '').toLowerCase().includes('coupon') ||
           (i.getAttribute('name') || '').toLowerCase().includes('name')
         ) || modalInputs[modalInputs.length - 1];
 
+        nameInput.focus();
         const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
         if (nativeSetter) {
           nativeSetter.call(nameInput, name);
@@ -649,7 +916,7 @@ export async function saveNesineCouponWithSession(
         // Click Kaydet button
         const allVisibleEls = Array.from(document.querySelectorAll('button, a, span, div, input[type="button"], input[type="submit"]'))
           .filter(isVisible) as HTMLElement[];
-        
+
         const kaydetBtn = allVisibleEls.find(btn => {
           const t = (btn.innerText || btn.getAttribute('value') || '').trim().toLowerCase();
           return t === 'kaydet' && btn.children.length === 0;
@@ -669,20 +936,22 @@ export async function saveNesineCouponWithSession(
         throw new Error('Kupon adı kutusu veya Kaydet butonuna ulaşılamadı.');
       }
 
-      await saveResponsePromise;
-      await new Promise(r => setTimeout(r, 400));
+      const saveRes = await saveResponsePromise;
+      console.log(`[NesineBot] Batch ${batchIdx + 1}/${totalBatches} save response:`, saveRes ? `${saveRes.status()} ${saveRes.url()}` : 'no matching POST within timeout');
+      // Give Nesine time to finish persisting and show the confirmation overlay
+      await new Promise(r => setTimeout(r, 1500));
       savedCount += currentBatch.length;
 
-      // Dismiss confirmation dialog if more batches remain
+      // Reload page between batches (same proven strategy as Chrome extension) to cleanly dismiss Nesine's green confirmation overlay & reset checkboxes
       if (batchIdx + 1 < totalBatches) {
-        await page.evaluate(() => {
-          const modalBtns = Array.from(document.querySelectorAll('button, a')).filter(btn => {
-            const t = ((btn as HTMLElement).innerText || '').trim().toLowerCase();
-            return t === 'tamam' || t === 'kapat' || t === 'vazgeç';
-          }) as HTMLElement[];
-          modalBtns.forEach(btn => btn.click());
+        console.log(`[NesineBot] Reloading Spor Toto page before batch ${batchIdx + 2}/${totalBatches}...`);
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 25000 }).catch(async () => {
+          await page.goto('https://www.nesine.com/sportoto', { waitUntil: 'domcontentloaded', timeout: 25000 });
         });
-        await new Promise(r => setTimeout(r, 150));
+        const reloaded = await waitForSportotoGrid();
+        if (!reloaded) {
+          throw new Error(`${batchIdx + 2}. kupon öncesi Spor Toto sayfası yenilenemedi.`);
+        }
       }
     }
 

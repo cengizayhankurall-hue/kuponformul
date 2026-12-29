@@ -168,6 +168,13 @@ export default function HomePage() {
   const [savingToNesine, setSavingToNesine] = useState(false);
   const [nesineSaveResult, setNesineSaveResult] = useState<{ success: boolean; message: string } | null>(null);
 
+  // Formül üretildiğinde Nesine Captcha oturumunu arka planda önceden hazırla (modal açılınca anında gelsin)
+  useEffect(() => {
+    if (results && results.columns && results.columns.length > 0 && !showNesineModal) {
+      fetch('/api/nesine/captcha?prewarm=1').catch(() => {});
+    }
+  }, [results]);
+
   // İddaa.com Aktar Modal Durumları (Sunucudan VPS / Yerel + 2 Adımlı SMS + Chrome Eklentisi)
   const [showIddaaModal, setShowIddaaModal] = useState(false);
   const [iddaaUsername, setIddaaUsername] = useState('');
@@ -178,12 +185,15 @@ export default function HomePage() {
   const [savingToIddaa, setSavingToIddaa] = useState(false);
   const [iddaaSaveResult, setIddaaSaveResult] = useState<{ success: boolean; message: string } | null>(null);
 
-  const fetchNesineCaptcha = async () => {
+  const fetchNesineCaptcha = async (forceNew = false) => {
     try {
       setCaptchaLoading(true);
       setCaptchaError(null);
-      setCaptchaImg(null);
-      const res = await fetch('/api/nesine/captcha');
+      if (forceNew) setCaptchaImg(null);
+      const url = !forceNew && nesineSessionId
+        ? `/api/nesine/captcha?sessionId=${encodeURIComponent(nesineSessionId)}`
+        : '/api/nesine/captcha';
+      const res = await fetch(url);
       const data = await res.json();
       if (data.success && data.captchaImage) {
         setCaptchaImg(data.captchaImage);
@@ -210,7 +220,7 @@ export default function HomePage() {
     setShowNesineModal(true);
     setNesineSaveResult(null);
     setNesineCaptcha('');
-    fetchNesineCaptcha();
+    fetchNesineCaptcha(true);
   };
 
   const handleTransferToIddaa = () => {
@@ -381,12 +391,12 @@ export default function HomePage() {
       } else {
         setNesineCaptcha('');
         setNesineSaveResult({ success: false, message: data?.error || 'Kaydetme işlemi başarısız oldu.' });
-        fetchNesineCaptcha();
+        fetchNesineCaptcha(true);
       }
     } catch (err: any) {
       setNesineCaptcha('');
       setNesineSaveResult({ success: false, message: 'Bağlantı hatası: ' + err.message });
-      fetchNesineCaptcha();
+      fetchNesineCaptcha(true);
     } finally {
       setSavingToNesine(false);
     }
@@ -2731,42 +2741,64 @@ export default function HomePage() {
               </div>
 
               <div>
-                <label className="text-xs font-bold text-slate-300 block mb-1.5">
-                  Güvenlik Doğrulama Kodu (Captcha)
-                </label>
-                <div className="flex items-center gap-2.5">
-                  <div className="h-12 w-40 shrink-0 bg-white dark:bg-slate-950 border-2 border-slate-300 dark:border-slate-700 rounded-xl flex items-center justify-center overflow-hidden shadow-inner p-1">
-                    {captchaImg ? (
-                      <img src={captchaImg} alt="Captcha" className="h-full w-full object-contain filter contrast-125" />
-                    ) : captchaLoading ? (
-                      <span className="text-xs text-sky-400 font-semibold flex items-center gap-1.5">
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" /> KOD ALINIYOR...
-                      </span>
-                    ) : (
-                      <span className="text-xs text-red-400 text-center px-1 font-medium">Yenile'ye Basın</span>
-                    )}
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className={`text-xs font-bold ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                    Güvenlik Doğrulama Kodu (Captcha)
+                  </label>
+                  <span className="text-[10px] text-slate-400">Okunmuyorsa yenileyin</span>
+                </div>
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      onClick={() => !captchaLoading && fetchNesineCaptcha(false)}
+                      title="Kodu yenilemek için tıklayın"
+                      className="h-20 flex-1 bg-white border-2 border-slate-300 dark:border-slate-600 rounded-xl flex items-center justify-center overflow-hidden shadow-inner px-2 py-1 cursor-pointer relative"
+                    >
+                      {captchaImg ? (
+                        <img
+                          src={captchaImg}
+                          alt="Captcha"
+                          className={`h-full w-full object-contain select-none transition-opacity ${captchaLoading ? 'opacity-40' : 'opacity-100'}`}
+                          style={{ filter: 'grayscale(1) contrast(1.85) brightness(1.02)', imageRendering: 'crisp-edges' }}
+                        />
+                      ) : captchaLoading ? (
+                        <span className="text-xs text-sky-600 font-semibold flex items-center gap-1.5">
+                          <RefreshCw className="w-4 h-4 animate-spin" /> Güvenlik kodu yükleniyor...
+                        </span>
+                      ) : (
+                        <span className="text-xs text-red-500 text-center px-1 font-medium">
+                          {captchaError || "Yenile'ye Basın"}
+                        </span>
+                      )}
+                      {captchaImg && captchaLoading && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-white/50">
+                          <RefreshCw className="w-5 h-5 animate-spin text-sky-600" />
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => fetchNesineCaptcha(false)}
+                      disabled={captchaLoading}
+                      title="Güvenlik Kodunu Hızlı Yenile"
+                      className={`h-20 px-3.5 rounded-xl border-2 transition cursor-pointer shrink-0 flex flex-col items-center justify-center gap-1 text-[11px] font-bold ${
+                        isDark ? 'bg-slate-800 border-slate-700 hover:bg-slate-700 text-slate-200' : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
+                      } disabled:opacity-50`}
+                    >
+                      <RefreshCw className={`w-4 h-4 ${captchaLoading ? 'animate-spin text-sky-400' : ''}`} />
+                      <span>Yenile</span>
+                    </button>
                   </div>
-                  
-                  <button
-                    type="button"
-                    onClick={fetchNesineCaptcha}
-                    disabled={captchaLoading}
-                    title="Güvenlik Kodunu Yenile"
-                    className={`p-3 rounded-xl border-2 transition cursor-pointer shrink-0 ${
-                      isDark ? 'bg-slate-800 border-slate-700 hover:bg-slate-750 text-slate-200' : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
-                    } disabled:opacity-50`}
-                  >
-                    <RefreshCw className={`w-4 h-4 ${captchaLoading ? 'animate-spin text-sky-400' : ''}`} />
-                  </button>
 
                   <input
                     type="text"
                     maxLength={5}
                     value={nesineCaptcha}
                     onChange={(e) => setNesineCaptcha(e.target.value.toUpperCase())}
-                    placeholder="KODU GİRİN"
-                    className={`w-full px-3 py-2.5 rounded-xl text-base uppercase tracking-widest text-center font-black border-2 focus:outline-none focus:border-yellow-400 transition ${
-                      isDark ? 'bg-slate-950 border-slate-700 text-yellow-400 placeholder:text-slate-600 placeholder:text-xs placeholder:font-normal' : 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400 placeholder:text-xs placeholder:font-normal'
+                    placeholder="YUKARIDAKİ KODU GİRİN"
+                    className={`w-full px-3.5 py-2.5 rounded-xl text-lg uppercase tracking-[0.35em] text-center font-black border-2 focus:outline-none focus:border-yellow-400 transition ${
+                      isDark ? 'bg-slate-950 border-slate-700 text-yellow-400 placeholder:text-slate-600 placeholder:text-xs placeholder:tracking-normal placeholder:font-normal' : 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400 placeholder:text-xs placeholder:tracking-normal placeholder:font-normal'
                     }`}
                   />
                 </div>
