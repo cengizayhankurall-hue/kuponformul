@@ -8,6 +8,112 @@ import Link from 'next/link';
 import { dbService } from '@/lib/supabase';
 import { SHOW_IDDAA } from '@/lib/siteConfig';
 
+function nCr(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  if (k === 0 || k === n) return 1;
+  let res = 1;
+  for (let i = 1; i <= k; i++) {
+    res = (res * (n - i + 1)) / i;
+  }
+  return Math.round(res);
+}
+
+function sumCombinationProducts(odds: number[], k: number): number {
+  if (k <= 0 || k > odds.length) return 0;
+  let total = 0;
+  const dfs = (start: number, left: number, prod: number) => {
+    if (left === 0) {
+      total += prod;
+      return;
+    }
+    for (let i = start; i <= odds.length - left; i++) {
+      dfs(i + 1, left - 1, prod * odds[i]);
+    }
+  };
+  dfs(0, k, 1);
+  return total;
+}
+
+function computeIddaaRealizedPayout(coupon: any, isSystem: boolean, systemLabel: string | null) {
+  const matches = Array.isArray(coupon.matches) ? coupon.matches : [];
+  const firstM = matches[0] || null;
+
+  let wonCount = 0;
+  let lostCount = 0;
+  let pendingCount = 0;
+  const wonOdds: number[] = [];
+
+  for (const m of matches) {
+    if (m.result === 'won') {
+      wonCount++;
+      const oddNum = Number(String(m.pickOdd ?? '').replace(',', '.'));
+      if (!isNaN(oddNum) && oddNum > 0) wonOdds.push(oddNum);
+    } else if (m.result === 'lost') {
+      lostCount++;
+    } else {
+      pendingCount++;
+    }
+  }
+
+  const stake = Number(coupon.stake || 0);
+  const potentialWin = Number(coupon.potential_win || 0);
+
+  if (!isSystem) {
+    const actualWin = coupon.status === 'won' ? potentialWin : 0;
+    return {
+      actualWin: Number(actualWin.toFixed(2)),
+      wonColumns: coupon.status === 'won' ? 1 : 0,
+      breakdownText: '',
+      wonCount,
+      lostCount,
+      pendingCount,
+      netProfit: Number((actualWin - stake).toFixed(2)),
+      minHits: matches.length
+    };
+  }
+
+  // Sistem boyutlarını belirle (ör. [4, 5, 6])
+  let systemSizes: number[] = [];
+  if (Array.isArray(firstM?.systemSizes) && firstM.systemSizes.length > 0) {
+    systemSizes = firstM.systemSizes.map(Number).filter((n: number) => !isNaN(n) && n > 0);
+  } else if (systemLabel) {
+    const found = systemLabel.match(/\d+/g);
+    if (found) systemSizes = found.map(Number).filter((n: number) => n > 0 && n <= matches.length);
+  }
+  if (systemSizes.length === 0) systemSizes = [4, 5, 6];
+  systemSizes = Array.from(new Set(systemSizes)).sort((a, b) => a - b);
+
+  const totalColumnsFromMath = systemSizes.reduce((acc, k) => acc + nCr(matches.length, k), 0);
+  const totalColumns = Number(coupon.columns_count || firstM?.columnsCount || totalColumnsFromMath || 1);
+  const unitStake = totalColumns > 0 && stake > 0 ? stake / totalColumns : 1;
+
+  let actualWin = 0;
+  let wonColumns = 0;
+  const breakdownParts: string[] = [];
+
+  for (const k of systemSizes) {
+    if (wonOdds.length >= k) {
+      const combSum = sumCombinationProducts(wonOdds, k);
+      const colCnt = nCr(wonOdds.length, k);
+      actualWin += combSum * unitStake;
+      wonColumns += colCnt;
+      breakdownParts.push(`${colCnt}×${k}'lü`);
+    }
+  }
+
+  const roundedWin = Number(actualWin.toFixed(2));
+  return {
+    actualWin: roundedWin,
+    wonColumns,
+    breakdownText: breakdownParts.join(' + '),
+    wonCount,
+    lostCount,
+    pendingCount,
+    netProfit: Number((roundedWin - stake).toFixed(2)),
+    minHits: Math.min(...systemSizes)
+  };
+}
+
 export default function DashboardPage() {
   const router = useRouter();
   
@@ -543,6 +649,9 @@ export default function DashboardPage() {
                   const matchCount = Array.isArray(coupon.matches) ? coupon.matches.length : 0;
                   const isSelected = selectedIddaaIds.has(coupon.id);
                   const isExpanded = expandedIddaaIds.has(coupon.id);
+                  const payout = computeIddaaRealizedPayout(coupon, isSystem, systemLabel);
+                  const hasFinishedAny = payout.wonCount + payout.lostCount > 0;
+                  const formatTL = (v: number) => v.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
                   return (
                     <div 
@@ -618,6 +727,16 @@ export default function DashboardPage() {
                               ) : (
                                 <span>Oran: <strong className="text-emerald-400">{coupon.total_odds}</strong></span>
                               )}
+                              {hasFinishedAny && (
+                                <>
+                                  <span>•</span>
+                                  <span className={`font-bold ${
+                                    coupon.status === 'won' ? 'text-emerald-400' : coupon.status === 'lost' ? 'text-rose-400' : 'text-amber-300'
+                                  }`}>
+                                    {payout.wonCount}/{matchCount} Tuttu
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -625,10 +744,35 @@ export default function DashboardPage() {
                         {/* Sağ Taraf: Kazanç + Durum + Sil + Aç/Kapat Oku */}
                         <div className="flex items-center justify-between sm:justify-end gap-3 pl-7 sm:pl-0 shrink-0">
                           <div className="text-left sm:text-right">
-                            <div className="text-[10px] text-neutral-500 leading-none">{isSystem ? 'Maks. Hedef' : 'Olası Kazanç'}</div>
-                            <div className={`font-black text-base leading-tight ${isSystem ? 'text-amber-400' : 'text-emerald-400'}`}>
-                              {coupon.potential_win} TL
-                            </div>
+                            {coupon.status === 'won' ? (
+                              <>
+                                <div className="text-[10px] text-emerald-400/90 font-semibold leading-none">
+                                  {isSystem && payout.pendingCount > 0 ? 'Şu Anki Kazanç' : 'Kazanılan Tutar'}
+                                </div>
+                                <div className="font-black text-base leading-tight text-emerald-400">
+                                  {formatTL(payout.actualWin)} TL
+                                </div>
+                                {isSystem && (
+                                  <div className={`text-[10px] font-bold leading-tight ${payout.netProfit >= 0 ? 'text-emerald-400/80' : 'text-amber-400/90'}`}>
+                                    {payout.wonColumns} Kolon • Net {payout.netProfit >= 0 ? '+' : ''}{formatTL(payout.netProfit)} TL
+                                  </div>
+                                )}
+                              </>
+                            ) : coupon.status === 'lost' ? (
+                              <>
+                                <div className="text-[10px] text-rose-400/80 leading-none">Kazanılan Tutar</div>
+                                <div className="font-black text-base leading-tight text-rose-400">
+                                  0,00 TL
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-[10px] text-neutral-500 leading-none">{isSystem ? 'Maks. Hedef' : 'Olası Kazanç'}</div>
+                                <div className={`font-black text-base leading-tight ${isSystem ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                  {coupon.potential_win} TL
+                                </div>
+                              </>
+                            )}
                           </div>
 
                           <div className={`px-2.5 py-1 text-[10px] font-black uppercase rounded-lg shrink-0 ${
@@ -670,6 +814,33 @@ export default function DashboardPage() {
                       {/* Açılır Maçlar Listesi (Sadece Genişletildiğinde Görünür) */}
                       {isExpanded && (
                         <div className="px-4 pb-4 pt-3 border-t border-neutral-800/80 bg-neutral-950/30 space-y-2">
+                          {isSystem && hasFinishedAny && (
+                            <div className={`p-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                              coupon.status === 'won'
+                                ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200'
+                                : coupon.status === 'lost'
+                                  ? 'bg-rose-950/20 border-rose-500/20 text-rose-200'
+                                  : 'bg-neutral-900 border-neutral-800 text-neutral-300'
+                            }`}>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-black">{payout.wonCount}/{matchCount} Maç Tuttu</span>
+                                {payout.wonColumns > 0 && (
+                                  <span className="text-[11px] opacity-85">
+                                    ({payout.wonColumns} Tutan Kolon: {payout.breakdownText})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-3 font-bold">
+                                <span>Bedel: {coupon.stake} TL</span>
+                                <span className={payout.actualWin > 0 ? 'text-emerald-400 font-black' : 'text-rose-400 font-black'}>
+                                  Ödenen: {formatTL(payout.actualWin)} TL
+                                </span>
+                                <span className={payout.netProfit >= 0 ? 'text-emerald-400' : 'text-amber-400'}>
+                                  (Net: {payout.netProfit >= 0 ? '+' : ''}{formatTL(payout.netProfit)} TL)
+                                </span>
+                              </div>
+                            </div>
+                          )}
                           {(coupon.matches || []).map((m: any, idx: number) => (
                             <div key={idx} className="p-2.5 bg-neutral-900 rounded-lg border border-neutral-800 flex justify-between items-center text-xs gap-2">
                               <div>
