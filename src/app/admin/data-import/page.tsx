@@ -181,8 +181,8 @@ export default function DataImportPage() {
         const fetchPromise = new Promise<any[]>((resolve, reject) => {
           const timeout = setTimeout(() => {
             window.removeEventListener('message', onExtensionMsg);
-            reject(new Error('Eklenti yanıt süresi aşıldı (6 saniye).'));
-          }, 6000);
+            reject(new Error('Eklenti yanıt süresi aşıldı (45 saniye).'));
+          }, 45000);
 
           const onExtensionMsg = (ev: MessageEvent) => {
             if (ev.data?.type === 'ST_FETCH_MACKOLIK_DAYS_SUCCESS') {

@@ -155,17 +155,100 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     const dates = request.dates || [];
     logDebug("FETCH_MACKOLIK_DAYS başladı. Gün sayısı: " + dates.length);
 
-    const fetchSingleDay = (dItem) => {
-      const url = `https://arsiv.mackolik.com/AjaxHandlers/ProgramDataHandler.ashx?type=6&sortValue=DATE&day=${dItem.dStr}&sort=-1&sortDir=-1&groupId=-1&np=0&sport=1`;
-      return fetch(url, {
-        headers: {
-          'Accept': 'application/json, text/javascript, */*; q=0.01',
-          'X-Requested-With': 'XMLHttpRequest'
+    const parseOddVal = (v) => {
+      if (!v || v === '-' || v === '0,00' || v === '0.00') return null;
+      const n = Number(String(v).replace(',', '.'));
+      return isNaN(n) || n === 0 ? null : n;
+    };
+
+    const fetchPopupExtraOdds = async (eventId) => {
+      try {
+        const r = await fetch(`https://arsiv.mackolik.com/AjaxHandlers/IddaaHandler.aspx?command=oddspopup&e=${eventId}&s=futbol`, {
+          headers: {
+            'Accept': 'application/json, text/javascript, */*; q=0.01',
+            'X-Requested-With': 'XMLHttpRequest'
+          }
+        });
+        if (!r.ok) return null;
+        const j = await r.json();
+        const markets = j?.data?.matches?.[0]?.bookies?.[0]?.markets || [];
+        if (!Array.isArray(markets) || markets.length === 0) return null;
+
+        const extra = {};
+        for (const mk of markets) {
+          const name = String(mk.name || '').trim();
+          const outcomes = Array.isArray(mk.outcomes) ? mk.outcomes : [];
+          if (name === '4,5 Alt/Üst' || name === '4.5 Alt/Üst') {
+            for (const o of outcomes) {
+              const on = String(o.name || '').toLowerCase();
+              const v = parseOddVal(o.value);
+              if (!v) continue;
+              if (on.includes('üst') || on.includes('ust')) extra.ust_45_odd = v;
+              else if (on.includes('alt')) extra.alt_45_odd = v;
+            }
+          } else if (name === '1. Yarı 0,5 Alt/Üst' || name === '1. Yarı 0.5 Alt/Üst') {
+            for (const o of outcomes) {
+              const on = String(o.name || '').toLowerCase();
+              const v = parseOddVal(o.value);
+              if (!v) continue;
+              if (on.includes('üst') || on.includes('ust')) extra.iy_05_ust_odd = v;
+              else if (on.includes('alt')) extra.iy_05_alt_odd = v;
+            }
+          } else if (name === 'Toplam Gol Aralığı' || name === 'Toplam Gol Araligi') {
+            for (const o of outcomes) {
+              const on = String(o.name || '').trim();
+              const v = parseOddVal(o.value);
+              if (!v) continue;
+              if (on === '0-1') extra.tg_0_1_odd = v;
+              else if (on === '2-3') extra.tg_2_3_odd = v;
+              else if (on === '4-5') extra.tg_4_5_odd = v;
+              else if (on === '6+' || on === '6 ve Üzeri') extra.tg_6_plus_odd = v;
+            }
+          }
         }
-      })
-      .then(res => res.text())
-      .then(text => ({ dStr: dItem.dStr, isoDate: dItem.isoDate, text }))
-      .catch(err => ({ dStr: dItem.dStr, isoDate: dItem.isoDate, text: '', error: err.message }));
+        return Object.keys(extra).length > 0 ? extra : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const fetchSingleDay = async (dItem) => {
+      const url = `https://arsiv.mackolik.com/AjaxHandlers/ProgramDataHandler.ashx?type=6&sortValue=DATE&day=${dItem.dStr}&sort=-1&sortDir=-1&groupId=-1&np=0&sport=1`;
+      try {
+        const res = await fetch(url, {
+          headers: {
+            'Accept': 'application/json, text/javascript, */*; q=0.01',
+            'X-Requested-With': 'XMLHttpRequest'
+          }
+        });
+        const text = await res.text();
+        const extraOddsByEventId = {};
+
+        // MV3 CSP uyumlu: eval kullanmadan satırlardaki (m[49], m[50], m[51]) üçlüsünden gerçek iddaaEventId'leri çıkar
+        const idSet = new Set();
+        const re = /'\d{4,6}','(\d{5,9})','\d{7,10}'/g;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+          if (match[1] && match[1] !== '0') idSet.add(match[1]);
+        }
+
+        const eventIds = Array.from(idSet);
+        logDebug(`${dItem.dStr} için ${eventIds.length} maçın detay oranları (4.5 Alt/Üst, İY 0.5) çekiliyor...`);
+
+        for (let i = 0; i < eventIds.length; i += 12) {
+          const chunk = eventIds.slice(i, i + 12);
+          await Promise.all(
+            chunk.map(async (eid) => {
+              const ex = await fetchPopupExtraOdds(eid);
+              if (ex) extraOddsByEventId[eid] = ex;
+            })
+          );
+        }
+
+        return { dStr: dItem.dStr, isoDate: dItem.isoDate, text, extraOddsByEventId };
+      } catch (err) {
+        return { dStr: dItem.dStr, isoDate: dItem.isoDate, text: '', error: err.message };
+      }
     };
 
     Promise.all(dates.map(fetchSingleDay))
