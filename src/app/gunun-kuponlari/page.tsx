@@ -245,6 +245,26 @@ export default function GununKuponlariPage() {
     return data.coupons.filter(c => c.category === selectedCategory);
   }, [data, selectedCategory]);
 
+  const dynamicStats = useMemo(() => {
+    const list = filteredCoupons;
+    if (!list.length) {
+      return { minOdd: 0, maxOdd: 0, dbMatches: 0, totalMatches: 0, avgHitRate: 0 };
+    }
+    const odds = list.map(c => c.totalOdds).filter(o => o > 0);
+    const allMatches = list.flatMap(c => c.matches || []);
+    const dbBacked = allMatches.filter(m => typeof m.dbSampleSize === 'number' && m.dbSampleSize >= 10 && typeof m.dbHitRate === 'number');
+    const avgHitRate = dbBacked.length > 0
+      ? Number((dbBacked.reduce((s, m) => s + (m.dbHitRate || 0), 0) / dbBacked.length).toFixed(1))
+      : 0;
+    return {
+      minOdd: odds.length ? Math.min(...odds) : 0,
+      maxOdd: odds.length ? Math.max(...odds) : 0,
+      dbMatches: dbBacked.length,
+      totalMatches: allMatches.length,
+      avgHitRate
+    };
+  }, [filteredCoupons]);
+
   return (
     <div className={`min-h-screen ${isDarkMode ? 'bg-neutral-950 text-neutral-100' : 'bg-neutral-50 text-neutral-900'} transition-colors duration-200 pb-20`}>
       {/* Header Banner */}
@@ -265,11 +285,11 @@ export default function GununKuponlariPage() {
               <h1 className="text-2xl sm:text-3xl font-black tracking-tight flex items-center gap-2.5">
                 <span>🎟️ Günün Kuponları</span>
                 <span className="text-xs sm:text-sm font-semibold px-2 py-0.5 rounded-lg bg-neutral-800 text-neutral-300 border border-neutral-700">
-                  3.00 - 15.00 Oran
+                  6 Analizli Kupon
                 </span>
               </h1>
               <p className="text-xs sm:text-sm text-neutral-400 mt-1 max-w-2xl">
-                Sadece Maç Sonucu, Sadece 2.5 Alt/Üst ve Karma Kuponlar dahil günün bülteninden 3-5 maçlık optimum güven ve oran dengesiyle hazırlanmış özel kuponlar.
+                400 bin maçlık veritabanı analizi ve Avrupa / Türkiye lig önceliğiyle hazırlanan MS 1-2, 2.5 Üst, Karma, Kasa Katlama, MS &amp; KG Var ve 2.5 Üst &amp; KG Var kuponları.
               </p>
             </div>
 
@@ -369,7 +389,7 @@ export default function GununKuponlariPage() {
                     : 'bg-neutral-900 border border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/10'
                 }`}
               >
-                <span>⚽ Sadece Maç Sonucu (MS)</span>
+                <span>⚽ MS 1 / MS 2 (3-4)</span>
               </button>
 
               <button
@@ -380,7 +400,7 @@ export default function GununKuponlariPage() {
                     : 'bg-neutral-900 border border-rose-500/30 text-rose-400 hover:bg-rose-500/10'
                 }`}
               >
-                <span>🔥 Sadece 2.5 Alt / Üst</span>
+                <span>🔥 2.5 Üst (3-5)</span>
               </button>
 
               <button
@@ -391,7 +411,7 @@ export default function GununKuponlariPage() {
                     : 'bg-neutral-900 border border-amber-500/30 text-amber-400 hover:bg-amber-500/10'
                 }`}
               >
-                <span>⚡ MS & 2.5 Alt/Üst Karma</span>
+                <span>⚡ MS + 2.5 Üst (4-6)</span>
               </button>
 
               <button
@@ -402,11 +422,33 @@ export default function GununKuponlariPage() {
                     : 'bg-neutral-900 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/10'
                 }`}
               >
-                <span>🛡️ Günün Bankosu</span>
+                <span>🛡️ Kasa Katlama (1.5-2)</span>
+              </button>
+
+              <button
+                onClick={() => setSelectedCategory('ms_kg')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition flex items-center gap-1.5 ${
+                  selectedCategory === 'ms_kg'
+                    ? 'bg-purple-500 text-white shadow-md font-black shadow-purple-500/20'
+                    : 'bg-neutral-900 border border-purple-500/30 text-purple-400 hover:bg-purple-500/10'
+                }`}
+              >
+                <span>🎯 MS 1/2 &amp; KG Var</span>
+              </button>
+
+              <button
+                onClick={() => setSelectedCategory('ou_kg')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition flex items-center gap-1.5 ${
+                  selectedCategory === 'ou_kg'
+                    ? 'bg-indigo-500 text-white shadow-md font-black shadow-indigo-500/20'
+                    : 'bg-neutral-900 border border-indigo-500/30 text-indigo-400 hover:bg-indigo-500/10'
+                }`}
+              >
+                <span>💥 2.5 Üst &amp; KG Var</span>
               </button>
             </div>
 
-            {/* Quick Stats Banner */}
+            {/* Quick Stats Banner (Dinamik Gerçek Veriler) */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
               <div className={`p-4 rounded-2xl border ${isDarkMode ? 'bg-neutral-900/50 border-neutral-800' : 'bg-white border-neutral-200 shadow-sm'}`}>
                 <div className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
@@ -414,25 +456,31 @@ export default function GununKuponlariPage() {
                   Gösterilen Kupon
                 </div>
                 <div className="text-2xl font-black text-emerald-400">{filteredCoupons.length} Kupon</div>
-                <div className="text-[10px] text-neutral-500 mt-0.5">3-5 Maçlık Kombineler</div>
+                <div className="text-[10px] text-neutral-500 mt-0.5">{dynamicStats.totalMatches} Toplam Seçim</div>
               </div>
 
               <div className={`p-4 rounded-2xl border ${isDarkMode ? 'bg-neutral-900/50 border-neutral-800' : 'bg-white border-neutral-200 shadow-sm'}`}>
                 <div className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
                   <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
-                  Oran Aralığı
+                  Gerçek Oran Aralığı
                 </div>
-                <div className="text-2xl font-black text-amber-400">3.42 - 13.65</div>
-                <div className="text-[10px] text-neutral-500 mt-0.5">3.00 & 15.00 Arası</div>
+                <div className="text-2xl font-black text-amber-400">
+                  {dynamicStats.minOdd.toFixed(2)} - {dynamicStats.maxOdd.toFixed(2)}
+                </div>
+                <div className="text-[10px] text-neutral-500 mt-0.5">Güncel Resmi Bülten</div>
               </div>
 
               <div className={`p-4 rounded-2xl border ${isDarkMode ? 'bg-neutral-900/50 border-neutral-800' : 'bg-white border-neutral-200 shadow-sm'}`}>
                 <div className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
-                  Kasa Uyumluluğu
+                  Veritabanı Analizi
                 </div>
-                <div className="text-2xl font-black text-cyan-400">%85 Güvenilirlik</div>
-                <div className="text-[10px] text-neutral-500 mt-0.5">MS, Alt/Üst ve Karma</div>
+                <div className="text-2xl font-black text-cyan-400">
+                  {dynamicStats.dbMatches}/{dynamicStats.totalMatches} Maç
+                </div>
+                <div className="text-[10px] text-neutral-500 mt-0.5">
+                  Ort. Tarihsel Tutma: %{dynamicStats.avgHitRate}
+                </div>
               </div>
 
               <div className={`p-4 rounded-2xl border ${isDarkMode ? 'bg-neutral-900/50 border-neutral-800' : 'bg-white border-neutral-200 shadow-sm'}`}>
@@ -510,15 +558,23 @@ export default function GununKuponlariPage() {
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2 mb-1.5">
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <span className="px-1.5 py-0.5 rounded text-[10px] font-black bg-neutral-800 text-neutral-300">
                                   {m.code}
                                 </span>
                                 <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wide">
                                   {m.league}
                                 </span>
+                                {typeof m.dbSampleSize === 'number' && m.dbSampleSize >= 10 && typeof m.dbHitRate === 'number' && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30"
+                                    title={`Benzer oranlı ${m.dbSampleSize} geçmiş maçta %${m.dbHitRate} gerçekleşti`}
+                                  >
+                                    DB: %{m.dbHitRate} ({m.dbSampleSize} maç)
+                                  </span>
+                                )}
                               </div>
-                              <div className="text-[11px] text-neutral-400 font-semibold flex items-center gap-1">
+                              <div className="text-[11px] text-neutral-400 font-semibold flex items-center gap-1 shrink-0">
                                 <Clock className="w-3 h-3" />
                                 {m.date} {m.time}
                               </div>
