@@ -265,7 +265,7 @@ export default function IyMsAnaliziPage() {
     }
     const past = filteredPastMatches.map(m => ({ ...m, isPastMatch: true }));
     const upcoming = filteredUpcomingMatches.map(m => ({ ...m, isPastMatch: false }));
-    return [...past, ...upcoming];
+    return [...upcoming, ...past];
   }, [viewMode, filteredUpcomingMatches, filteredPastMatches]);
 
   // Date Counts for Upcoming Matches
@@ -836,7 +836,7 @@ export default function IyMsAnaliziPage() {
 
                   return (
                     <div
-                      key={m.id}
+                      key={`${isPast ? 'past' : 'up'}-${m.id}`}
                       className={`p-5 rounded-3xl border transition-all hover:shadow-xl relative overflow-hidden ${
                         isPast
                           ? m.isTopHit
