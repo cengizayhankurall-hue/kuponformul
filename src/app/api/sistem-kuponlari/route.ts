@@ -8,10 +8,14 @@ import path from 'path';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
+// Bump version whenever coupon structure or odds rules change so old caches invalidate automatically
+const SCHEMA_VERSION = 3;
+const EXPECTED_COUPON_COUNT = 5;
+
 const agent = new https.Agent({
   rejectUnauthorized: false,
   keepAlive: true,
-  maxSockets: 10
+  maxSockets: 16
 });
 
 function httpsGet(urlStr: string, referer = 'https://arsiv.mackolik.com/Genis-Iddaa-Programi'): Promise<{ status: number; text: string }> {
@@ -29,7 +33,7 @@ function httpsGet(urlStr: string, referer = 'https://arsiv.mackolik.com/Genis-Id
           'Referer': referer,
           'X-Requested-With': 'XMLHttpRequest'
         },
-        timeout: 4000
+        timeout: 4500
       };
 
       const req = https.request(options, (res) => {
@@ -46,41 +50,202 @@ function httpsGet(urlStr: string, referer = 'https://arsiv.mackolik.com/Genis-Id
         resolve({ status: 504, text: '' });
       });
       req.end();
-    } catch (e) {
+    } catch {
       resolve({ status: 500, text: '' });
     }
   });
 }
 
-const iymsOddsCache = new Map<string, Record<string, number>>();
+interface ExtendedMatchOdds {
+  iyms?: Record<string, number>;      // Normalized keys: 1/1, 1/0, 1/2, 0/1, 0/0, 0/2, 2/1, 2/0, 2/2
+  ust25?: number;
+  alt25?: number;
+  ust35?: number;
+  alt35?: number;
+  ust45?: number;
+  alt45?: number;
+  kgVar?: number;
+  kgYok?: number;
+  msKgVar?: Record<string, number>;   // 'MS 1 & KG VAR', 'MS 2 & KG VAR', 'MS X & KG VAR'
+  msOu25?: Record<string, number>;    // 'MS 1 & 2.5 ÜST', 'MS 1 & 2.5 ALT', etc.
+}
 
-async function fetchMatchIyMsOdds(eventId: string): Promise<Record<string, number> | null> {
+const extendedOddsCache = new Map<string, ExtendedMatchOdds>();
+
+function parseOdd(val: any): number | null {
+  if (!val || val === '-' || val === '0,00' || val === '0.00' || val === 0) return null;
+  const num = Number(String(val).replace(',', '.'));
+  return isNaN(num) || num <= 1.01 ? null : num;
+}
+
+function normalizeIyMsKey(raw: string): string | null {
+  const cleaned = String(raw || '').toUpperCase().replace(/\s+/g, '').replace(/X/g, '0');
+  const valid = ['1/1', '1/0', '1/2', '0/1', '0/0', '0/2', '2/1', '2/0', '2/2'];
+  return valid.includes(cleaned) ? cleaned : null;
+}
+
+async function fetchMatchExtendedOdds(eventId: string): Promise<ExtendedMatchOdds | null> {
   if (!eventId || eventId === '0') return null;
-  if (iymsOddsCache.has(eventId)) return iymsOddsCache.get(eventId)!;
+  if (extendedOddsCache.has(eventId)) return extendedOddsCache.get(eventId)!;
 
   try {
     const url = `https://arsiv.mackolik.com/AjaxHandlers/IddaaHandler.aspx?command=oddspopup&e=${eventId}&s=futbol`;
     const res = await httpsGet(url, 'https://arsiv.mackolik.com/Genis-Iddaa-Programi');
-    if (res.status === 200 && res.text?.length > 200) {
+    if (res.status === 200 && res.text?.length > 150) {
       const parsed = JSON.parse(res.text);
       const markets = parsed?.data?.matches?.[0]?.bookies?.[0]?.markets || [];
-      const mk = markets.find((m: any) => m.name && m.name.includes('İlk Yarı/Maç'));
-      if (mk && Array.isArray(mk.outcomes)) {
-        const result: Record<string, number> = {};
-        for (const out of mk.outcomes) {
-          const val = Number(String(out.value).replace(',', '.'));
-          if (val > 1) {
-            result[out.name] = val;
+      const ext: ExtendedMatchOdds = {};
+
+      for (const mk of markets) {
+        const name = String(mk.name || '').trim();
+        const lower = name.toLowerCase();
+        const outcomes: Array<{ name: string; value: any }> = Array.isArray(mk.outcomes) ? mk.outcomes : [];
+        if (outcomes.length === 0) continue;
+
+        // 1. İlk Yarı / Maç Sonucu (Türkçe 'İ' -> 'i\u0307' toLowerCase farkına karşı güvenli kontrol)
+        if (
+          name.includes('İlk Yarı/Maç') ||
+          name.includes('Yarı/Maç Sonucu') ||
+          name.toLocaleLowerCase('tr-TR').includes('ilk yarı/maç') ||
+          lower.includes('ilk yari/mac')
+        ) {
+          const iymsMap: Record<string, number> = {};
+          for (const out of outcomes) {
+            const key = normalizeIyMsKey(out.name);
+            const val = parseOdd(out.value);
+            if (key && val) iymsMap[key] = val;
           }
+          if (Object.keys(iymsMap).length >= 3) {
+            ext.iyms = iymsMap;
+          }
+          continue;
         }
-        if (Object.keys(result).length >= 5) {
-          iymsOddsCache.set(eventId, result);
-          return result;
+
+        // 2. 4,5 Alt/Üst (sadece tam maç toplam gol, korner/kart/ilk yarı değil!)
+        if (name === '4,5 Alt/Üst' || name === '4.5 Alt/Üst') {
+          for (const out of outcomes) {
+            const oname = String(out.name || '').toLowerCase();
+            const val = parseOdd(out.value);
+            if (!val) continue;
+            if (oname.includes('üst') || oname.includes('ust')) ext.ust45 = val;
+            else if (oname.includes('alt')) ext.alt45 = val;
+          }
+          continue;
+        }
+
+        // 3. 3,5 Alt/Üst
+        if (name === '3,5 Alt/Üst' || name === '3.5 Alt/Üst') {
+          for (const out of outcomes) {
+            const oname = String(out.name || '').toLowerCase();
+            const val = parseOdd(out.value);
+            if (!val) continue;
+            if (oname.includes('üst') || oname.includes('ust')) ext.ust35 = val;
+            else if (oname.includes('alt')) ext.alt35 = val;
+          }
+          continue;
+        }
+
+        // 4. 2,5 Alt/Üst
+        if (name === '2,5 Alt/Üst' || name === '2.5 Alt/Üst') {
+          for (const out of outcomes) {
+            const oname = String(out.name || '').toLowerCase();
+            const val = parseOdd(out.value);
+            if (!val) continue;
+            if (oname.includes('üst') || oname.includes('ust')) ext.ust25 = val;
+            else if (oname.includes('alt')) ext.alt25 = val;
+          }
+          continue;
+        }
+
+        // 5. Karşılıklı Gol
+        if (name === 'Karşılıklı Gol') {
+          for (const out of outcomes) {
+            const oname = String(out.name || '').toLowerCase();
+            const val = parseOdd(out.value);
+            if (!val) continue;
+            if (oname === 'var') ext.kgVar = val;
+            else if (oname === 'yok') ext.kgYok = val;
+          }
+          continue;
+        }
+
+        // 6. MS ve Karşılıklı Gol (MS1 & Var, MSX & Var, MS2 & Var)
+        if (name === 'MS ve Karşılıklı Gol' || (lower.startsWith('ms ve') && lower.includes('karşılıklı'))) {
+          const msKgMap: Record<string, number> = {};
+          for (const out of outcomes) {
+            const oname = String(out.name || '').toUpperCase().replace(/\s+/g, ' ').trim();
+            const val = parseOdd(out.value);
+            if (!val) continue;
+            if (oname.includes('VAR')) {
+              if (oname.includes('MS1') || oname.startsWith('1 ')) msKgMap['MS 1 & KG VAR'] = val;
+              else if (oname.includes('MS2') || oname.startsWith('2 ')) msKgMap['MS 2 & KG VAR'] = val;
+              else if (oname.includes('MSX') || oname.includes('MS0') || oname.startsWith('X ') || oname.startsWith('0 ')) msKgMap['MS X & KG VAR'] = val;
+            }
+          }
+          if (Object.keys(msKgMap).length > 0) {
+            ext.msKgVar = msKgMap;
+          }
+          continue;
+        }
+
+        // 7. MS ve 2,5 Alt/Üst (1 ve Üst, 2 ve Üst, X ve Üst, 1 ve Alt, 2 ve Alt, X ve Alt)
+        if (name === 'MS ve 2,5 Alt/Üst' || name === 'MS ve 2.5 Alt/Üst') {
+          const msOuMap: Record<string, number> = {};
+          for (const out of outcomes) {
+            const oname = String(out.name || '').toUpperCase().replace(/\s+/g, ' ').trim();
+            const val = parseOdd(out.value);
+            if (!val) continue;
+            const isUst = oname.includes('ÜST') || oname.includes('UST');
+            const isAlt = oname.includes('ALT');
+            if (!isUst && !isAlt) continue;
+            const suffix = isUst ? '2.5 ÜST' : '2.5 ALT';
+            if (oname.startsWith('1 ') || oname.includes('MS1')) msOuMap[`MS 1 & ${suffix}`] = val;
+            else if (oname.startsWith('2 ') || oname.includes('MS2')) msOuMap[`MS 2 & ${suffix}`] = val;
+            else if (oname.startsWith('X ') || oname.startsWith('0 ') || oname.includes('MSX') || oname.includes('MS0')) msOuMap[`MS X & ${suffix}`] = val;
+          }
+          if (Object.keys(msOuMap).length > 0) {
+            ext.msOu25 = msOuMap;
+          }
+          continue;
         }
       }
+
+      extendedOddsCache.set(eventId, ext);
+      return ext;
     }
-  } catch (e) {}
+  } catch {}
   return null;
+}
+
+async function enrichMatchesWithExtendedOdds(matches: any[], maxCount = 60): Promise<void> {
+  const candidates = matches
+    .filter(m => !m.extendedOdds && (m.iddaaEventId || m.eventId || m.id))
+    .slice(0, maxCount);
+
+  const CONCURRENCY = 12;
+  for (let i = 0; i < candidates.length; i += CONCURRENCY) {
+    const chunk = candidates.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (m) => {
+        const iddaaId = String(m.iddaaEventId || m.eventId || m.id || '');
+        if (iddaaId && iddaaId !== '0') {
+          const ext = await fetchMatchExtendedOdds(iddaaId);
+          if (ext) {
+            m.extendedOdds = ext;
+            if (ext.iyms) m.iymsOdds = ext.iyms;
+            if (ext.ust45 && !parseOdd(m.ust45)) m.ust45 = ext.ust45;
+            if (ext.alt45 && !parseOdd(m.alt45)) m.alt45 = ext.alt45;
+            if (ext.ust35 && !parseOdd(m.ust35)) m.ust35 = ext.ust35;
+            if (ext.alt35 && !parseOdd(m.alt35)) m.alt35 = ext.alt35;
+            if (ext.ust25 && !parseOdd(m.ust25)) m.ust25 = ext.ust25;
+            if (ext.alt25 && !parseOdd(m.alt25)) m.alt25 = ext.alt25;
+            if (ext.kgVar && !parseOdd(m.kgVar)) m.kgVar = ext.kgVar;
+            if (ext.kgYok && !parseOdd(m.kgYok)) m.kgYok = ext.kgYok;
+          }
+        }
+      })
+    );
+  }
 }
 
 const STORE_FILE = path.join(process.cwd(), 'data', 'system_coupons_store.json');
@@ -101,6 +266,12 @@ function cleanTeamName(name?: string): string {
     .trim();
 }
 
+function getMatchKey(m: any): string {
+  if (m.id && String(m.id) !== '0') return `id_${String(m.id)}`;
+  if (m.matchId && String(m.matchId) !== '0') return `id_${String(m.matchId)}`;
+  return `tm_${cleanTeamName(m.homeTeam)}_${cleanTeamName(m.awayTeam)}_${m.date || ''}`;
+}
+
 function matchTeams(a?: string, b?: string): boolean {
   if (!a || !b) return false;
   const ca = cleanTeamName(a);
@@ -114,7 +285,7 @@ function matchTeams(a?: string, b?: string): boolean {
 }
 
 const BAD_FALLBACK_TEAMS = [
-  'Salzburg', 'Lyon', 'Kuopion', 'Hoffenheim', 'Celta Vigo', 
+  'Salzburg', 'Lyon', 'Kuopion', 'Hoffenheim', 'Celta Vigo',
   'Dinamo Zagreb', 'Union St.G', 'Lech Poznan', 'Celje', 'Torreense',
   'Universitatea', 'Gent', 'Lugano', 'Sparta Prag', 'Mardin 1969', 'Manisa Futbol'
 ];
@@ -130,17 +301,21 @@ function isCouponCorruptedWithPastMatches(coupons: any[]): boolean {
   );
 }
 
-function loadStoredCoupons(dateStr: string): SystemCoupon[] | null {
+function loadStoredCoupons(dateStr: string, requireCurrentVersion = true): SystemCoupon[] | null {
   for (const f of [STORE_FILE, STORE_FILE_PUBLIC]) {
     try {
       if (fs.existsSync(f)) {
         const data = JSON.parse(fs.readFileSync(f, 'utf-8'));
-        if (data && data[dateStr] && Array.isArray(data[dateStr].coupons) && data[dateStr].coupons.length >= 4) {
-          if (isCouponCorruptedWithPastMatches(data[dateStr].coupons)) continue;
-          return data[dateStr].coupons;
+        const entry = data?.[dateStr];
+        if (!entry || !Array.isArray(entry.coupons)) continue;
+        if (requireCurrentVersion && (entry.version !== SCHEMA_VERSION || entry.coupons.length < EXPECTED_COUPON_COUNT)) {
+          continue;
         }
+        if (entry.coupons.length < 4) continue;
+        if (isCouponCorruptedWithPastMatches(entry.coupons)) continue;
+        return entry.coupons;
       }
-    } catch (e) {}
+    } catch {}
   }
   return null;
 }
@@ -150,12 +325,19 @@ function loadStoredPayload(dateStr: string): any | null {
     try {
       if (fs.existsSync(f)) {
         const data = JSON.parse(fs.readFileSync(f, 'utf-8'));
-        if (data && data[dateStr] && Array.isArray(data[dateStr].coupons) && data[dateStr].coupons.length >= 4) {
-          if (isCouponCorruptedWithPastMatches(data[dateStr].coupons)) continue;
-          return data[dateStr];
+        const entry = data?.[dateStr];
+        if (
+          entry &&
+          entry.version === SCHEMA_VERSION &&
+          Array.isArray(entry.coupons) &&
+          entry.coupons.length >= EXPECTED_COUPON_COUNT &&
+          entry.coupons.every((c: any) => Array.isArray(c.matches) && c.matches.length === 9)
+        ) {
+          if (isCouponCorruptedWithPastMatches(entry.coupons)) continue;
+          return entry;
         }
       }
-    } catch (e) {}
+    } catch {}
   }
   return null;
 }
@@ -169,31 +351,36 @@ function saveStoredCoupons(dateStr: string, coupons: SystemCoupon[], yesterday?:
       if (fs.existsSync(f)) {
         try {
           data = JSON.parse(fs.readFileSync(f, 'utf-8'));
-        } catch (e) {}
+        } catch {}
       }
       data[dateStr] = {
+        version: SCHEMA_VERSION,
         timestamp: Date.now(),
         coupons,
         ...(yesterday ? { yesterday } : (data[dateStr]?.yesterday ? { yesterday: data[dateStr].yesterday } : {}))
       };
       fs.writeFileSync(f, JSON.stringify(data, null, 2), 'utf-8');
-    } catch (e) {}
+    } catch {}
   }
 }
 
-
 export interface SystemMatch {
   id: string;
+  matchKey?: string;
   code: string;
   homeTeam: string;
   awayTeam: string;
   league: string;
   date: string;
   time: string;
-  marketType: 'ms' | 'goals' | 'iyms';
+  marketType: 'ms' | 'goals' | 'iyms' | 'combo';
   marketName: string;
   choice: string;
   odd: number;
+  tierLabel?: string;
+  dbSampleSize?: number;
+  dbHitRate?: number;
+  dbValueScore?: number;
   reason?: string;
   score?: string;
   iyScore?: string;
@@ -245,19 +432,14 @@ export interface YesterdaySummary {
 
 // In-memory cache for instant response (< 5ms) - Gün boyunca kupon ve maçlar sabit!
 let cachedSystemResponse: {
+  version: number;
   dateKey: string;
   timestamp: number;
   lastLiveScoreUpdate: number;
   payload: any;
 } | null = null;
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 saat boyunca sabit!
-const LIVE_SCORE_REFRESH_INTERVAL = 60 * 1000; // Canlı skor kontrolü en fazla 60 saniyede bir
-
-function parseOdd(val: any): number | null {
-  if (!val || val === '-' || val === '0,00' || val === '0.00' || val === 0) return null;
-  const num = Number(String(val).replace(',', '.'));
-  return isNaN(num) || num <= 1.01 ? null : num;
-}
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const LIVE_SCORE_REFRESH_INTERVAL = 60 * 1000;
 
 function getSubsets<T>(arr: T[], k: number): T[][] {
   if (k === 0) return [[]];
@@ -315,8 +497,8 @@ function generatePayoutTable(odds: number[], systemSizes: number[], misli: numbe
     table.push({
       hitCount: k,
       comboDetails: comboParts.join(' + '),
-      minPayout: Number(minPayout.toFixed(2)),
-      maxPayout: Number(maxPayout.toFixed(2)),
+      minPayout: Number((minPayout === Infinity ? 0 : minPayout).toFixed(2)),
+      maxPayout: Number((maxPayout === -Infinity ? 0 : maxPayout).toFixed(2)),
       avgPayout: Number(avgPayout.toFixed(2))
     });
   }
@@ -326,11 +508,11 @@ function generatePayoutTable(odds: number[], systemSizes: number[], misli: numbe
 
 function getIstanbulDates() {
   const now = new Date();
-  const todayYmd = new Intl.DateTimeFormat('en-CA', { 
-    timeZone: 'Europe/Istanbul', 
-    year: 'numeric', 
-    month: '2-digit', 
-    day: '2-digit' 
+  const todayYmd = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Istanbul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
   }).format(now);
   const [ty, tm, td] = todayYmd.split('-');
   const todayDot = `${td}.${tm}.${ty}`;
@@ -365,8 +547,6 @@ function isMatchPast(dateStr?: string, timeStr?: string): boolean {
 
     const nowIstanbul = new Date(new Date().toLocaleString('en-US', { timeZone: 'Europe/Istanbul' }));
     const matchIstanbul = new Date(year, month - 1, day, hour, minute);
-
-    // Maç başlama saati geçmişse true
     return nowIstanbul.getTime() >= matchIstanbul.getTime();
   } catch {
     return false;
@@ -378,45 +558,57 @@ function evaluateScoreWon(choice: string, msScore: string, iyScore?: string): bo
   const parts = msScore.split('-').map(s => parseInt(s.trim(), 10));
   if (parts.length !== 2 || isNaN(parts[0]) || isNaN(parts[1])) return false;
   const [h, a] = parts;
-  const ch = choice.toUpperCase().trim();
+  const total = h + a;
+  const ch = choice.toUpperCase().replace(/\s+/g, ' ').trim();
+
+  // Combo markets: MS + KG VAR / KG YOK & MS + 2.5 ALT/ÜST (ör: "MS 1 & KG VAR", "MS 1 & 2.5 ÜST")
+  if (ch.includes('&') || ch.includes(' VE ')) {
+    const sep = ch.includes('&') ? '&' : ' VE ';
+    const [leftRaw, rightRaw] = ch.split(sep).map(s => s.trim());
+    if (leftRaw && rightRaw) {
+      const leftWon = evaluateScoreWon(leftRaw, msScore, iyScore);
+      const rightWon = evaluateScoreWon(rightRaw, msScore, iyScore);
+      return leftWon && rightWon;
+    }
+  }
 
   // MS
-  if (ch === 'MS 1' || ch === '1') return h > a;
-  if (ch === 'MS 2' || ch === '2') return a > h;
-  if (ch === 'MS 0' || ch === 'MS X' || ch === 'X' || ch === '0') return h === a;
+  if (ch === 'MS 1' || ch === 'MS1' || ch === '1') return h > a;
+  if (ch === 'MS 2' || ch === 'MS2' || ch === '2') return a > h;
+  if (ch === 'MS 0' || ch === 'MS X' || ch === 'MS0' || ch === 'MSX' || ch === 'X' || ch === '0') return h === a;
 
   // Alt / Üst
-  if (ch === '2.5 ÜST' || ch === '2.5 UST' || ch === 'ÜST' || ch === 'UST') return (h + a) >= 3;
-  if (ch === '2.5 ALT' || ch === 'ALT') return (h + a) <= 2;
-  if (ch === '3.5 ÜST' || ch === '3.5 UST') return (h + a) >= 4;
-  if (ch === '3.5 ALT') return (h + a) <= 3;
-  if (ch === '4.5 ÜST' || ch === '4.5 UST') return (h + a) >= 5;
-  if (ch === '4.5 ALT') return (h + a) <= 4;
-  if (ch === '1.5 ÜST' || ch === '1.5 UST') return (h + a) >= 2;
-  if (ch === '1.5 ALT') return (h + a) <= 1;
+  if (ch === '2.5 ÜST' || ch === '2.5 UST' || ch === '2,5 ÜST' || ch === 'ÜST' || ch === 'UST') return total >= 3;
+  if (ch === '2.5 ALT' || ch === '2,5 ALT' || ch === 'ALT') return total <= 2;
+  if (ch === '3.5 ÜST' || ch === '3.5 UST' || ch === '3,5 ÜST') return total >= 4;
+  if (ch === '3.5 ALT' || ch === '3,5 ALT') return total <= 3;
+  if (ch === '4.5 ÜST' || ch === '4.5 UST' || ch === '4,5 ÜST') return total >= 5;
+  if (ch === '4.5 ALT' || ch === '4,5 ALT') return total <= 4;
+  if (ch === '1.5 ÜST' || ch === '1.5 UST' || ch === '1,5 ÜST') return total >= 2;
+  if (ch === '1.5 ALT' || ch === '1,5 ALT') return total <= 1;
 
   // KG
-  if (ch === 'KG VAR') return h > 0 && a > 0;
-  if (ch === 'KG YOK') return h === 0 || a === 0;
+  if (ch === 'KG VAR' || ch === 'VAR') return h > 0 && a > 0;
+  if (ch === 'KG YOK' || ch === 'YOK') return h === 0 || a === 0;
 
-  // İY / MS (ör. '1/1', 'X/1', '2/2', 'X/2', '1/X', '2/X', '1/2', '2/1', 'X/X')
-  if (ch.includes('/') || ch.includes('İY/MS')) {
-    const rawChoice = ch.replace('(İY/MS)', '').trim();
+  // İY / MS (ör. '1/1', '1/0', '2/0', '0/1', '0/2', '0/0', '1/2', '2/1', '1/X', 'X/1' vb.)
+  if (ch.includes('/')) {
+    const rawChoice = ch.replace('(İY/MS)', '').trim().replace(/X/g, '0');
     const slashParts = rawChoice.split('/');
     if (slashParts.length === 2) {
       const expectedIy = slashParts[0].trim();
       const expectedMs = slashParts[1].trim();
-      const msRes = h > a ? '1' : a > h ? '2' : 'X';
+      const msRes = h > a ? '1' : a > h ? '2' : '0';
       if (expectedMs !== msRes) return false;
 
       if (iyScore && iyScore.includes('-')) {
         const iyParts = iyScore.split('-').map(s => parseInt(s.trim(), 10));
         if (iyParts.length === 2 && !isNaN(iyParts[0]) && !isNaN(iyParts[1])) {
-          const iyRes = iyParts[0] > iyParts[1] ? '1' : iyParts[1] > iyParts[0] ? '2' : 'X';
+          const iyRes = iyParts[0] > iyParts[1] ? '1' : iyParts[1] > iyParts[0] ? '2' : '0';
           return expectedIy === iyRes;
         }
       }
-      return expectedMs === msRes;
+      return false;
     }
   }
 
@@ -427,333 +619,407 @@ function isObscureLeague(leagueStr?: string): boolean {
   if (!leagueStr) return false;
   const l = leagueStr.toUpperCase().trim();
   const obscureKeywords = [
-    'AFC', 'AŞMP', 'AFCK', 'EST', 'CZYR', 'VEN', 'KAT', 'IRAN', 'HİNS', 'HIN', 'KOS', 'MAC', 
-    'SUUD', 'KAZ', 'KAZP', 'UGA', 'RUA', 'KEN', 'MOZ', 'BOTS', 'HKPL', 'JLK', 
+    'AFC', 'AŞMP', 'AFCK', 'EST', 'CZYR', 'VEN', 'KAT', 'IRAN', 'HİNS', 'HIN', 'KOS', 'MAC',
+    'SUUD', 'KAZ', 'KAZP', 'UGA', 'RUA', 'KEN', 'MOZ', 'BOTS', 'HKPL', 'JLK',
     'MLTP', 'PARK', 'FAS', 'BLPK', 'URUK', 'İTC', 'CFL', '2. LIG', '3.LIG',
-    'SERIE D', 'BAE', 'KUV', 'BAH', 'MIS', 'CEZ', 'TUN', 'THA', 'VNM', 'MYS', 'IND'
+    'SERIE D', 'BAE', 'KUV', 'BAH', 'MIS', 'MSR', 'CEZ', 'TUN', 'THA', 'VNM', 'MYS', 'IND',
+    'GÜN', 'NİJ', 'ETH', 'TAN', 'ZAM', 'ANG', 'BOL', 'EKV', 'PER', 'PAR', 'OMA', 'ÜRD', 'LÜB'
   ];
   return obscureKeywords.some(k => l.startsWith(k) || l.includes(k));
 }
 
+// 1 = UEFA + Türkiye + Avrupa Majör & Prestijli Ligler (EN ÖNCELİKLİ)
+// 2 = Diğer Avrupa / İngiltere 1-2 / Normal ligler (İKİNCİ KADEME)
+// 3 = Cezayir, Mısır, Arap/Afrika/Asya alt ligleri (SADECE BÜLTEN ÇOK AZSA SON ÇARE)
+function getLeagueBucket(m: any): 1 | 2 | 3 {
+  const league = String(m.league || '').toUpperCase().trim();
+  const teams = `${(m.homeTeam || '').toLowerCase()} ${(m.awayTeam || '').toLowerCase()}`;
+
+  if (isObscureLeague(league)) return 3;
+
+  const isUefa =
+    (league === 'ŞMP' || league === 'AVL' || league === 'AVKL' || league === 'UEGL' ||
+      league === 'UYL' || league === 'AVR' || league === 'KONF' || league.includes('UEFA')) &&
+    !league.includes('AFC') && !league.includes('AŞMP');
+  if (isUefa) return 1;
+
+  const tier1Leagues = [
+    'TSL', 'T1L', 'ZTK', 'TK',
+    'İNG', 'İNP', 'İNCL', 'İSP', 'İSP1', 'İSP2', 'İTA', 'İTA1', 'İTA2',
+    'ALM', 'AL1', 'AL2', 'FRA', 'FRA1', 'FRA2',
+    'HOL', 'HOL1', 'HOL2', 'POR', 'POR1', 'POR2', 'BEL', 'BEL1',
+    'İSK', 'İKCL', 'AVS', 'İSV', 'DAN', 'NOR', 'NOR1', 'İSV1',
+    'POL', 'POL1', 'ÇEK', 'YUN', 'HIR', 'SIR', 'ROM', 'UKR'
+  ];
+  if (tier1Leagues.includes(league)) return 1;
+
+  const isMajorTeam =
+    /\b(galatasaray|fenerbahçe|beşiktaş|trabzonspor|başakşehir|samsunspor|göztepe|barcelona|real madrid|bayern|manchester|man\. utd|arsenal|atletico|dortmund|napoli|leipzig|sporting|psv|lille|chelsea|liverpool|como|feyenoord|aston villa|juventus|milan|roma|paris|psg|ajax|monaco|leverkusen|sociedad|celtic|marseille|marsilya|atalanta|freiburg|braga|porto|benfica|tottenham|everton|newcastle|west ham|brighton|leeds|crystal palace|fulham|brentford|bournemouth|wolverhampton|southampton|sunderland)\b/i.test(teams) ||
+    (m.homeTeam || '').toLowerCase().trim() === 'inter' ||
+    (m.awayTeam || '').toLowerCase().trim() === 'inter';
+  if (isMajorTeam) return 1;
+
+  return 2;
+}
+
 function getMatchPriority(m: any): number {
+  const bucket = getLeagueBucket(m);
+  if (bucket === 3) return -10000;
+
   const league = String(m.league || '').toUpperCase().trim();
   const home = (m.homeTeam || '').toLowerCase().trim();
   const away = (m.awayTeam || '').toLowerCase().trim();
   const teams = `${home} ${away}`;
 
-  // Eğer alt sıra / istenmeyen lig ise direkt en dip öncelik (-10000)
-  if (isObscureLeague(league)) {
-    return -10000;
-  }
-
-  // 1. Kademe: UEFA AVRUPA KUPALARI (ŞAMPİYONLAR LİGİ, AVRUPA LİGİ, KONFERANS LİGİ, UEFA GENÇLİK)
   if (
-    (league === 'ŞMP' || 
-    league === 'AVL' || 
-    league === 'AVKL' || 
-    league === 'UEGL' || 
-    league === 'UYL' || 
-    league === 'AVR' || 
-    league === 'KONF' ||
-    league.includes('UEFA')) &&
-    !league.includes('AFC') &&
-    !league.includes('AŞMP')
+    (league === 'ŞMP' || league === 'AVL' || league === 'AVKL' || league === 'UEGL' ||
+      league === 'UYL' || league === 'AVR' || league === 'KONF' || league.includes('UEFA')) &&
+    !league.includes('AFC') && !league.includes('AŞMP')
   ) {
     return 30000;
   }
 
-  // 2. Kademe: Türkiye Süper Lig (TSL), 1. Lig (T1L), İngiltere Premier Lig (İNG), Championship (İNCL), Majör Avrupa Ligleri
-  if (['TSL', 'T1L', 'İNG', 'İNCL', 'İSP', 'İSP1', 'İTA', 'İTA1', 'ALM', 'AL1', 'FRA', 'FRA1'].includes(league)) {
+  if (['TSL', 'T1L', 'ZTK', 'İNG', 'İNP', 'İNCL', 'İSP', 'İSP1', 'İTA', 'İTA1', 'ALM', 'AL1', 'FRA', 'FRA1'].includes(league)) {
     return 20000;
   }
 
-  // 3. Kademe: Büyük Kulüpler
-  const isMajorTeam = 
-    /\b(galatasaray|fenerbahçe|beşiktaş|trabzonspor|barcelona|real madrid|bayern|manchester|man\. utd|arsenal|atletico|dortmund|napoli|leipzig|sporting cp|psv|lille|chelsea|liverpool|como|feyenoord|aston villa|juventus|milan|roma|paris|psg|ajax|monaco|leverkusen|sociedad|celtic|marseille|marsilya|atalanta|freiburg|braga|porto|benfica)\b/i.test(teams) ||
+  const isMajorTeam =
+    /\b(galatasaray|fenerbahçe|beşiktaş|trabzonspor|barcelona|real madrid|bayern|manchester|man\. utd|arsenal|atletico|dortmund|napoli|leipzig|sporting|psv|lille|chelsea|liverpool|como|feyenoord|aston villa|juventus|milan|roma|paris|psg|ajax|monaco|leverkusen|sociedad|celtic|marseille|marsilya|atalanta|freiburg|braga|porto|benfica|tottenham|everton|newcastle|west ham)\b/i.test(teams) ||
     home === 'inter' || away === 'inter';
-
   if (isMajorTeam) return 15000;
 
-  // 4. Kademe: Prestijli Avrupa Ligleri ve Kupaları (Hollanda, Belçika, Portekiz, İskoçya, Almanya 2-3, Rusya Kupası, Çek Ligi, Belarus, İspanya 2, İtalya 2, Fransa 2, Polonya vb.)
-  if (['HOL', 'POR', 'BEL', 'İSK', 'İKCL', 'AL2', 'AL3', 'İNG1', 'İNG2', 'İNTK', 'İSP2', 'İTA2', 'FRA2', 'RUK', 'ÇEK', 'BLR', 'POL', 'POL1'].includes(league)) {
-    return 10000;
+  if (bucket === 1) return 10000;
+
+  if (['İN1', 'İN2', 'İNG1', 'İNG2', 'AL3', 'İNTK', 'RUK', 'BLR', 'KİRL', 'İRL', 'FİN'].includes(league)) {
+    return 4000;
   }
 
-  // 5. Kademe: İskandinav ve Diğer Avrupa Ligleri (Avusturya, İsviçre, Danimarka, Norveç, İsveç, İrlanda, Finlandiya vb.)
-  if (['AVS', 'İSV', 'DAN', 'NOR', 'NOR1', 'İSV1', 'İSV2', 'FİN', 'İRL'].includes(league)) {
-    return 5000;
-  }
-
-  // 6. Kademe: Diğer ligler
-  return 100;
+  return 500;
 }
 
-interface MsCandidate {
-  choice: 'MS 1' | 'MS X' | 'MS 2';
-  odd: number;
-  reason: string;
+// =============================================================
+// VERİTABANI (past_matches ~400K MAÇ) ORAN ANALİZ MOTORU
+// =============================================================
+interface PastScoreRow {
+  ms_score: string;
+  iy_score: string | null;
 }
 
-function getMsCandidates(m: any): MsCandidate[] {
-  const o = m.odds || m;
-  const ms1 = parseOdd(o.ms1);
-  const msX = parseOdd(o.msX || o.ms0);
-  const ms2 = parseOdd(o.ms2);
-  const list: MsCandidate[] = [];
-
-  if (ms1) list.push({ choice: 'MS 1', odd: ms1, reason: `${m.homeTeam} ev sahibi galibiyeti (${ms1.toFixed(2)})` });
-  if (ms2) list.push({ choice: 'MS 2', odd: ms2, reason: `${m.awayTeam} deplasman galibiyeti (${ms2.toFixed(2)})` });
-  if (msX) list.push({ choice: 'MS X', odd: msX, reason: `Dengeli mücadele, beraberlik tercihi (${msX.toFixed(2)})` });
-
-  return list;
+interface MatchDbProfile {
+  rows: PastScoreRow[];
+  iyRows: PastScoreRow[];
+  tolerance: string | null;
 }
 
-function findMsChoiceInRange(
-  m: any, 
-  minOdd: number, 
-  maxOdd: number, 
-  allowMsX: boolean
-): MsCandidate | null {
-  const allCandidates = getMsCandidates(m);
-  let candidates = allCandidates.filter(c => c.odd >= minOdd && c.odd <= maxOdd);
-  
-  if (!allowMsX) {
-    candidates = candidates.filter(c => c.choice !== 'MS X');
-  }
-  
-  if (candidates.length === 0) return null;
+const dbProfileCache = new Map<string, { ts: number; profile: MatchDbProfile }>();
+const DB_PROFILE_TTL = 60 * 60 * 1000; // 1 saat
 
-  candidates.sort((a, b) => {
-    const isSideBet = (c: string) => (c === 'MS X' ? 0 : 1);
-    const scoreDiff = isSideBet(b.choice) - isSideBet(a.choice);
-    if (scoreDiff !== 0) return scoreDiff;
-    return a.odd - b.odd;
-  });
-
-  return candidates[0];
+function getDelta(odd: number, pct: number, minDelta = 0.03): number {
+  return Math.max(minDelta, Number((odd * pct).toFixed(2)));
 }
 
-interface GoalCandidate {
-  choice: string;
-  odd: number;
-  marketName: string;
-  marketType: 'goals';
-  reason: string;
+async function querySimilarPastRows(
+  ms1: number,
+  ms0: number,
+  ms2: number,
+  pct: number,
+  todayYmd: string,
+  minDate?: string
+): Promise<PastScoreRow[]> {
+  if (!supabase) return [];
+  let q = supabase
+    .from('past_matches')
+    .select('ms_score, iy_score')
+    .not('ms_score', 'is', null)
+    .lt('match_date', todayYmd);
+
+  if (minDate) q = q.gte('match_date', minDate);
+
+  if (ms1 > 0) {
+    const d1 = getDelta(ms1, pct, 0.03);
+    q = q.gte('ms_1_odd', ms1 - d1).lte('ms_1_odd', ms1 + d1);
+  }
+  if (ms0 > 0) {
+    const d0 = getDelta(ms0, pct, 0.05);
+    q = q.gte('ms_0_odd', ms0 - d0).lte('ms_0_odd', ms0 + d0);
+  }
+  if (ms2 > 0) {
+    const d2 = getDelta(ms2, pct, 0.03);
+    q = q.gte('ms_2_odd', ms2 - d2).lte('ms_2_odd', ms2 + d2);
+  }
+
+  const { data, error } = await q.limit(600);
+  if (error || !data) return [];
+  return (data as any[]).filter(r => typeof r.ms_score === 'string' && r.ms_score.includes('-'));
 }
 
-function getGoalCandidates(m: any): GoalCandidate[] {
-  const o = m.odds || m;
-  const ust25 = parseOdd(o.ust25);
-  const alt25 = parseOdd(o.alt25);
-  const ust35 = parseOdd(o.ust35);
-  const alt35 = parseOdd(o.alt35);
-  const ust45 = parseOdd(o.ust45);
-  const alt45 = parseOdd(o.alt45);
-  const kgVar = parseOdd(o.kgVar);
-  const kgYok = parseOdd(o.kgYok);
-  const list: GoalCandidate[] = [];
+async function fetchDbProfileForMatch(m: any, todayYmd: string, recentCutoff: string): Promise<MatchDbProfile> {
+  const ms1 = parseOdd(m.ms1) || 0;
+  const ms0 = parseOdd(m.msX || m.ms0) || 0;
+  const ms2 = parseOdd(m.ms2) || 0;
 
-  if (ust25) list.push({ choice: '2.5 ÜST', odd: ust25, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} tempolu hücum ve bol pozisyon (2.5 Üst)` });
-  if (alt25) list.push({ choice: '2.5 ALT', odd: alt25, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} kontrollü savunma ve düşük tempo (2.5 Alt)` });
-  if (ust35) list.push({ choice: '3.5 ÜST', odd: ust35, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} yüksek skor ve gol fırtınası (3.5 Üst)` });
-  if (alt35) list.push({ choice: '3.5 ALT', odd: alt35, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} dengeli skor beklentisi (3.5 Alt)` });
-  if (ust45) list.push({ choice: '4.5 ÜST', odd: ust45, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} bol gollü karşılaşma (4.5 Üst)` });
-  if (alt45) list.push({ choice: '4.5 ALT', odd: alt45, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} dengeli savunma güvenliği (4.5 Alt)` });
-  if (kgVar) list.push({ choice: 'KG VAR', odd: kgVar, marketName: 'Karşılıklı Gol', marketType: 'goals', reason: `${m.homeTeam} ve ${m.awayTeam} karşılıklı gol üretir (KG Var)` });
-  if (kgYok) list.push({ choice: 'KG YOK', odd: kgYok, marketName: 'Karşılıklı Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} en az bir tarafın gol atamadığı mücadele (KG Yok)` });
+  if (!supabase || (ms1 <= 0 && ms0 <= 0 && ms2 <= 0)) {
+    return { rows: [], iyRows: [], tolerance: null };
+  }
 
-  return list;
+  const cacheKey = `${todayYmd}_${ms1.toFixed(2)}_${ms0.toFixed(2)}_${ms2.toFixed(2)}`;
+  const cached = dbProfileCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < DB_PROFILE_TTL) {
+    return cached.profile;
+  }
+
+  let rows = await querySimilarPastRows(ms1, ms0, ms2, 0.06, todayYmd, recentCutoff);
+  let tolerance: string | null = '%6 (son 3 yıl)';
+
+  if (rows.length < 25) {
+    const all6 = await querySimilarPastRows(ms1, ms0, ms2, 0.06, todayYmd);
+    if (all6.length > rows.length) {
+      rows = all6;
+      tolerance = '%6 (tüm arşiv)';
+    }
+  }
+
+  if (rows.length < 25) {
+    const recent12 = await querySimilarPastRows(ms1, ms0, ms2, 0.12, todayYmd, recentCutoff);
+    if (recent12.length > rows.length) {
+      rows = recent12;
+      tolerance = '%12 (son 3 yıl)';
+    }
+  }
+
+  if (rows.length < 20) {
+    const all12 = await querySimilarPastRows(ms1, ms0, ms2, 0.12, todayYmd);
+    if (all12.length > rows.length) {
+      rows = all12;
+      tolerance = '%12 (tüm arşiv)';
+    }
+  }
+
+  const iyRows = rows.filter(r => typeof r.iy_score === 'string' && r.iy_score.includes('-'));
+  const profile: MatchDbProfile = { rows, iyRows, tolerance };
+  dbProfileCache.set(cacheKey, { ts: Date.now(), profile });
+  return profile;
 }
 
-function findGoalChoiceInRange(m: any, minOdd: number, maxOdd: number): GoalCandidate | null {
-  const allCandidates = getGoalCandidates(m);
-  const inRange = allCandidates.filter(c => c.odd >= minOdd && c.odd <= maxOdd);
-  if (inRange.length === 0) return null;
+async function enrichMatchesWithDbProfiles(matches: any[], todayYmd: string, maxCount = 55): Promise<void> {
+  if (!supabase) return;
+  const year = parseInt(todayYmd.slice(0, 4), 10) || 2026;
+  const recentCutoff = `${year - 3}-01-01`;
 
-  inRange.sort((a, b) => a.odd - b.odd);
-  return inRange[0];
+  const targets = matches.filter(m => !m.dbProfile && (parseOdd(m.ms1) || parseOdd(m.ms2))).slice(0, maxCount);
+  const CONCURRENCY = 10;
+  for (let i = 0; i < targets.length; i += CONCURRENCY) {
+    const chunk = targets.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (m) => {
+        try {
+          m.dbProfile = await fetchDbProfileForMatch(m, todayYmd, recentCutoff);
+        } catch {
+          m.dbProfile = { rows: [], iyRows: [], tolerance: null };
+        }
+      })
+    );
+  }
 }
 
-interface HybridCandidate {
-  choice: string;
-  odd: number;
-  marketName: string;
-  marketType: 'ms' | 'goals';
-  reason: string;
+interface DbEvaluation {
+  sampleSize: number;
+  hitCount: number;
+  hitRatePct: number;
+  valueScore: number;
+  rankingScore: number;
 }
 
-function findHybridChoiceInRange(
-  m: any,
-  minOdd: number,
-  maxOdd: number,
-  preferMarket: 'ms' | 'goals',
-  allowMsX: boolean
-): HybridCandidate | null {
-  const o = m.odds || m;
-  const ms1 = parseOdd(o.ms1);
-  const msX = parseOdd(o.msX || o.ms0);
-  const ms2 = parseOdd(o.ms2);
-  const ust25 = parseOdd(o.ust25);
-  const alt25 = parseOdd(o.alt25);
-  const ust35 = parseOdd(o.ust35);
-  const alt35 = parseOdd(o.alt35);
+function evaluateOptionWithDb(m: any, opt: CandidateOption): DbEvaluation {
+  const profile: MatchDbProfile | undefined = m.dbProfile;
+  const isIyMs = opt.marketType === 'iyms';
+  const rows = isIyMs ? (profile?.iyRows || []) : (profile?.rows || []);
+  const sampleSize = rows.length;
 
-  const msCandidates: HybridCandidate[] = [];
-  if (ms1 && ms1 >= minOdd && ms1 <= maxOdd) {
-    msCandidates.push({ choice: 'MS 1', odd: ms1, marketName: 'Maç Sonucu', marketType: 'ms', reason: `${m.homeTeam} galibiyeti (${ms1.toFixed(2)})` });
-  }
-  if (ms2 && ms2 >= minOdd && ms2 <= maxOdd) {
-    msCandidates.push({ choice: 'MS 2', odd: ms2, marketName: 'Maç Sonucu', marketType: 'ms', reason: `${m.awayTeam} galibiyeti (${ms2.toFixed(2)})` });
-  }
-  if (allowMsX && msX && msX >= minOdd && msX <= maxOdd) {
-    msCandidates.push({ choice: 'MS X', odd: msX, marketName: 'Maç Sonucu', marketType: 'ms', reason: `Dengeli mücadele, beraberlik (${msX.toFixed(2)})` });
+  const priorProb = Math.min(0.85, Math.max(0.03, 0.88 / opt.odd));
+
+  if (sampleSize < 5) {
+    return {
+      sampleSize,
+      hitCount: 0,
+      hitRatePct: Number((priorProb * 100).toFixed(1)),
+      valueScore: Number((priorProb * opt.odd).toFixed(2)),
+      rankingScore: 0.85
+    };
   }
 
-  const goalCandidates: HybridCandidate[] = [];
-  if (ust25 && ust25 >= minOdd && ust25 <= maxOdd) {
-    goalCandidates.push({ choice: '2.5 ÜST', odd: ust25, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} bol gollü ve tempolu (2.5 Üst - ${ust25.toFixed(2)})` });
-  }
-  if (alt25 && alt25 >= minOdd && alt25 <= maxOdd) {
-    goalCandidates.push({ choice: '2.5 ALT', odd: alt25, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} kontrollü savunma ve az gol (2.5 Alt - ${alt25.toFixed(2)})` });
-  }
-  if (ust35 && ust35 >= minOdd && ust35 <= maxOdd) {
-    goalCandidates.push({ choice: '3.5 ÜST', odd: ust35, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} yüksek skorlu maç (3.5 Üst - ${ust35.toFixed(2)})` });
-  }
-  if (alt35 && alt35 >= minOdd && alt35 <= maxOdd) {
-    goalCandidates.push({ choice: '3.5 ALT', odd: alt35, marketName: 'Toplam Gol', marketType: 'goals', reason: `${m.homeTeam} - ${m.awayTeam} dengeli skor ve savunma (3.5 Alt - ${alt35.toFixed(2)})` });
+  let hitCount = 0;
+  for (const r of rows) {
+    if (evaluateScoreWon(opt.choice, r.ms_score, r.iy_score || undefined)) {
+      hitCount++;
+    }
   }
 
-  const primary = preferMarket === 'ms' ? msCandidates : goalCandidates;
-  const secondary = preferMarket === 'ms' ? goalCandidates : msCandidates;
+  const rawRate = hitCount / sampleSize;
+  const rawValue = rawRate * opt.odd;
 
-  if (primary.length > 0) {
-    primary.sort((a, b) => a.odd - b.odd);
-    return primary[0];
-  }
-  if (secondary.length > 0) {
-    secondary.sort((a, b) => a.odd - b.odd);
-    return secondary[0];
-  }
+  const PRIOR_WEIGHT = 18;
+  const smoothedProb = (hitCount + PRIOR_WEIGHT * priorProb) / (sampleSize + PRIOR_WEIGHT);
+  const smoothedValue = smoothedProb * opt.odd;
 
-  return null;
-}
-
-interface IyMsCandidate {
-  choice: string;
-  odd: number;
-  marketName: string;
-  marketType: 'iyms';
-  reason: string;
-}
-
-function getEstimatedIyMsOdds(m: any): Record<string, number> {
-  const o = m.odds || m;
-  const ms1 = parseOdd(o.ms1) || 2.10;
-  const msX = parseOdd(o.msX || o.ms0) || 3.10;
-  const ms2 = parseOdd(o.ms2) || 2.90;
-  const iy1 = parseOdd(o.iy1);
-  const iy2 = parseOdd(o.iy2);
-
-  const odd11 = Number((iy1 ? iy1 * 0.85 + ms1 * 0.75 : ms1 * 1.55).toFixed(2));
-  const oddX1 = Number((ms1 * 2.65).toFixed(2));
-  const odd22 = Number((iy2 ? iy2 * 0.85 + ms2 * 0.75 : ms2 * 1.62).toFixed(2));
-  const oddX2 = Number((ms2 * 2.65).toFixed(2));
-  const oddXX = Number((msX * 1.58).toFixed(2));
-  const odd1X = Number((msX * 3.85).toFixed(2));
-  const odd2X = Number((msX * 3.85).toFixed(2));
-  const odd12 = Number(Math.max(22.0, ms2 * 7.5).toFixed(2));
-  const odd21 = Number(Math.max(22.0, ms1 * 7.5).toFixed(2));
+  const rankingScore = smoothedValue * 0.65 + smoothedProb * 0.85;
 
   return {
-    '1/1': Math.max(1.30, odd11),
-    'X/1': Math.max(2.80, oddX1),
-    '2/2': Math.max(1.30, odd22),
-    'X/2': Math.max(2.80, oddX2),
-    'X/X': Math.max(3.00, oddXX),
-    '1/X': Math.max(8.00, odd1X),
-    '2/X': Math.max(8.00, odd2X),
-    '1/2': Math.max(15.00, odd12),
-    '2/1': Math.max(15.00, odd21)
+    sampleSize,
+    hitCount,
+    hitRatePct: Number((rawRate * 100).toFixed(1)),
+    valueScore: Number(rawValue.toFixed(2)),
+    rankingScore
   };
 }
 
-function getIyMsCandidates(m: any): IyMsCandidate[] {
-  const list: IyMsCandidate[] = [];
-  const iyms = m.iymsOdds || (m.odds && m.odds.iymsOdds) || getEstimatedIyMsOdds(m);
-  
-  if (!iyms || typeof iyms !== 'object') {
-    return list;
-  }
+interface CandidateOption {
+  choice: string;
+  odd: number;
+  marketType: 'ms' | 'goals' | 'iyms' | 'combo';
+  marketName: string;
+  reason: string;
+}
 
-  const outcomeReasons: Record<string, string> = {
-    '1/1': `${m.homeTeam} ilk yarıdan skor üstünlüğü sağlar ve maçı kazanır (1/1)`,
-    'X/1': `İlk yarı dengede geçer, ikinci yarı ${m.homeTeam} maçı kazanır (X/1)`,
-    '2/2': `${m.awayTeam} deplasmanda ilk yarıyı önde bitirir ve maçı kazanır (2/2)`,
-    'X/2': `İlk yarı dengede kalır, ikinci yarı ${m.awayTeam} maçı kazanır (X/2)`,
-    'X/X': `90 dakika boyunca eşitlik bozulmaz (X/X)`,
-    '1/X': `${m.homeTeam} ilk yarıyı önde kapatır, son bölümde beraberlik gelir (1/X)`,
-    '2/X': `${m.awayTeam} ilk yarıyı önde kapatır, son bölümde beraberlik gelir (2/X)`,
-    '1/2': `İlk yarı ${m.homeTeam} öne geçer, ikinci yarı ${m.awayTeam} maçı çevirir (1/2)`,
-    '2/1': `İlk yarı ${m.awayTeam} öne geçer, ikinci yarı ${m.homeTeam} maçı çevirir (2/1)`
+function sortByMidpoint<T extends { odd: number }>(items: T[], minOdd: number, maxOdd: number): T[] {
+  const mid = (minOdd + maxOdd) / 2;
+  return [...items].sort((a, b) => Math.abs(a.odd - mid) - Math.abs(b.odd - mid));
+}
+
+function getMsOptions(m: any, allowMsX: boolean): CandidateOption[] {
+  const o = m.odds || m;
+  const ms1 = parseOdd(o.ms1);
+  const msX = parseOdd(o.msX || o.ms0);
+  const ms2 = parseOdd(o.ms2);
+  const list: CandidateOption[] = [];
+
+  if (ms1) list.push({ choice: 'MS 1', odd: ms1, marketType: 'ms', marketName: 'Maç Sonucu', reason: `${m.homeTeam} ev sahibi galibiyeti (${ms1.toFixed(2)})` });
+  if (ms2) list.push({ choice: 'MS 2', odd: ms2, marketType: 'ms', marketName: 'Maç Sonucu', reason: `${m.awayTeam} deplasman galibiyeti (${ms2.toFixed(2)})` });
+  if (allowMsX && msX) list.push({ choice: 'MS X', odd: msX, marketType: 'ms', marketName: 'Maç Sonucu', reason: `Dengeli mücadele, beraberlik tercihi (${msX.toFixed(2)})` });
+  return list;
+}
+
+// Kupon 2 için SADECE: 2.5 ÜST, 3.5 ÜST, 4.5 ÜST, KG VAR, KG YOK (ALT YOK!)
+function getCoupon2GoalOptions(m: any): CandidateOption[] {
+  const o = m.odds || m;
+  const ext: ExtendedMatchOdds | undefined = m.extendedOdds;
+  const ust25 = parseOdd(o.ust25) || ext?.ust25 || null;
+  const ust35 = parseOdd(o.ust35) || ext?.ust35 || null;
+  const ust45 = parseOdd(o.ust45) || ext?.ust45 || null;
+  const kgVar = parseOdd(o.kgVar) || ext?.kgVar || null;
+  const kgYok = parseOdd(o.kgYok) || ext?.kgYok || null;
+
+  const list: CandidateOption[] = [];
+  if (ust25) list.push({ choice: '2.5 ÜST', odd: ust25, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} tempolu hücum beklentisi (2.5 Üst - ${ust25.toFixed(2)})` });
+  if (ust35) list.push({ choice: '3.5 ÜST', odd: ust35, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} yüksek skor potansiyeli (3.5 Üst - ${ust35.toFixed(2)})` });
+  if (ust45) list.push({ choice: '4.5 ÜST', odd: ust45, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} bol gollü sürpriz hedefi (4.5 Üst - ${ust45.toFixed(2)})` });
+  if (kgVar) list.push({ choice: 'KG VAR', odd: kgVar, marketType: 'goals', marketName: 'Karşılıklı Gol', reason: `${m.homeTeam} ve ${m.awayTeam} karşılıklı gol üretir (KG Var - ${kgVar.toFixed(2)})` });
+  if (kgYok) list.push({ choice: 'KG YOK', odd: kgYok, marketType: 'goals', marketName: 'Karşılıklı Gol', reason: `${m.homeTeam} - ${m.awayTeam} en az bir taraf gol bulamaz (KG Yok - ${kgYok.toFixed(2)})` });
+  return list;
+}
+
+// Kupon 3 için: MS 1-X-2 & 2.5 / 3.5 Alt-Üst
+function getCoupon3HybridOptions(m: any, preferMarket: 'ms' | 'goals' | 'any', allowMsX: boolean): CandidateOption[] {
+  const o = m.odds || m;
+  const ext: ExtendedMatchOdds | undefined = m.extendedOdds;
+
+  const msOpts = getMsOptions(m, allowMsX);
+
+  const ust25 = parseOdd(o.ust25) || ext?.ust25 || null;
+  const alt25 = parseOdd(o.alt25) || ext?.alt25 || null;
+  const ust35 = parseOdd(o.ust35) || ext?.ust35 || null;
+  const alt35 = parseOdd(o.alt35) || ext?.alt35 || null;
+  const goalOpts: CandidateOption[] = [];
+
+  if (ust25) goalOpts.push({ choice: '2.5 ÜST', odd: ust25, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} bol gollü tempo (2.5 Üst - ${ust25.toFixed(2)})` });
+  if (alt25) goalOpts.push({ choice: '2.5 ALT', odd: alt25, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} kontrollü savunma (2.5 Alt - ${alt25.toFixed(2)})` });
+  if (ust35) goalOpts.push({ choice: '3.5 ÜST', odd: ust35, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} yüksek skor beklentisi (3.5 Üst - ${ust35.toFixed(2)})` });
+  if (alt35) goalOpts.push({ choice: '3.5 ALT', odd: alt35, marketType: 'goals', marketName: 'Toplam Gol', reason: `${m.homeTeam} - ${m.awayTeam} dengeli skor sınırı (3.5 Alt - ${alt35.toFixed(2)})` });
+
+  if (preferMarket === 'ms') return msOpts;
+  if (preferMarket === 'goals') return goalOpts;
+  return [...msOpts, ...goalOpts];
+}
+
+// Kupon 4 için SADECE GERÇEK RESMİ İY/MS oranları (uydurma/tahmini oran YOK!)
+function getRealIyMsOptions(m: any, allowedChoices?: string[]): CandidateOption[] {
+  const iyms: Record<string, number> | undefined = m.extendedOdds?.iyms || m.iymsOdds;
+  if (!iyms || typeof iyms !== 'object') return [];
+
+  const reasonMap: Record<string, string> = {
+    '1/1': `${m.homeTeam} ilk yarıdan üstünlük kurup maçı kazanır (1/1)`,
+    '2/2': `${m.awayTeam} deplasmanda ilk yarı ve maç sonu kazanır (2/2)`,
+    '0/1': `İlk yarı dengede biter, ikinci yarı ${m.homeTeam} kazanır (0/1)`,
+    '0/2': `İlk yarı dengede biter, ikinci yarı ${m.awayTeam} kazanır (0/2)`,
+    '0/0': `İlk yarı ve maç sonu beraberlikle tamamlanır (0/0)`,
+    '1/0': `${m.homeTeam} ilk yarıyı önde kapatır, maç berabere biter (1/0)`,
+    '2/0': `${m.awayTeam} ilk yarıyı önde kapatır, maç berabere biter (2/0)`,
+    '1/2': `İlk yarı ${m.homeTeam} önde, ikinci yarı ${m.awayTeam} geri döner (1/2)`,
+    '2/1': `İlk yarı ${m.awayTeam} önde, ikinci yarı ${m.homeTeam} geri döner (2/1)`
   };
 
-  for (const [choice, reasonTpl] of Object.entries(outcomeReasons)) {
-    const rawVal = iyms[choice] || iyms[choice.toLowerCase()] || iyms[choice.replace('/', '')];
-    const odd = parseOdd(rawVal);
-    if (odd && odd >= 1.20) {
-      list.push({
+  const list: CandidateOption[] = [];
+  for (const [key, rawOdd] of Object.entries(iyms)) {
+    const norm = normalizeIyMsKey(key);
+    if (!norm) continue;
+    if (allowedChoices && allowedChoices.length > 0 && !allowedChoices.includes(norm)) continue;
+    const odd = parseOdd(rawOdd);
+    if (!odd || odd < 2.00) continue; // Kupon 4 kesin alt sınır: 2.00 ve üzeri!
+    list.push({
+      choice: norm,
+      odd,
+      marketType: 'iyms',
+      marketName: 'İlk Yarı / Maç Sonu',
+      reason: `${reasonMap[norm] || norm} - ${odd.toFixed(2)}`
+    });
+  }
+  return list;
+}
+
+// Kupon 5 (YENİ) için SADECE GERÇEK RESMİ: MS & KG VAR ve MS & 2.5 ALT/ÜST
+function getRealComboOptions(m: any, preferSubType: 'msKg' | 'msOu25' | 'any'): CandidateOption[] {
+  const ext: ExtendedMatchOdds | undefined = m.extendedOdds;
+  if (!ext) return [];
+
+  const kgOpts: CandidateOption[] = [];
+  if (ext.msKgVar) {
+    for (const [choice, odd] of Object.entries(ext.msKgVar)) {
+      if (!odd || odd < 2.20) continue;
+      kgOpts.push({
         choice,
         odd,
-        marketName: 'İlk Yarı / Maç Sonu',
-        marketType: 'iyms',
-        reason: `${reasonTpl} - ${odd.toFixed(2)}`
+        marketType: 'combo',
+        marketName: 'MS & KG Var',
+        reason: `${m.homeTeam} - ${m.awayTeam} kombo tahmini: ${choice} (${odd.toFixed(2)})`
       });
     }
   }
 
-  return list;
-}
-
-function findIyMsChoiceInRange(
-  m: any,
-  minOdd: number,
-  maxOdd: number,
-  allowedChoices?: string[]
-): IyMsCandidate | null {
-  const allCandidates = getIyMsCandidates(m);
-  let inRange = allCandidates.filter(c => c.odd >= minOdd && c.odd <= maxOdd);
-  if (allowedChoices && allowedChoices.length > 0) {
-    const matched = inRange.filter(c => allowedChoices.includes(c.choice));
-    if (matched.length > 0) inRange = matched;
+  const ouOpts: CandidateOption[] = [];
+  if (ext.msOu25) {
+    for (const [choice, odd] of Object.entries(ext.msOu25)) {
+      if (!odd || odd < 2.20) continue;
+      ouOpts.push({
+        choice,
+        odd,
+        marketType: 'combo',
+        marketName: 'MS & 2.5 Alt/Üst',
+        reason: `${m.homeTeam} - ${m.awayTeam} kombo tahmini: ${choice} (${odd.toFixed(2)})`
+      });
+    }
   }
-  if (inRange.length === 0) return null;
 
-  inRange.sort((a, b) => a.odd - b.odd);
-  return inRange[0];
+  if (preferSubType === 'msKg') return kgOpts;
+  if (preferSubType === 'msOu25') return ouOpts;
+  return [...kgOpts, ...ouOpts];
 }
 
-async function enrichMatchesWithIyMs(matches: any[]): Promise<void> {
-  const needFetch = matches.filter(m => !m.iymsOdds && (m.iddaaEventId || m.eventId || m.id));
-  const batch = needFetch.slice(0, 25);
-  await Promise.all(
-    batch.map(async (m) => {
-      const iddaaId = String(m.iddaaEventId || m.eventId || m.id || '');
-      if (iddaaId && iddaaId !== '0') {
-        const odds = await fetchMatchIyMsOdds(iddaaId);
-        if (odds) {
-          m.iymsOdds = odds;
-        }
-      }
-    })
-  );
-}
-
-function createEvaluatedPastCoupon(
+function buildSystemCoupon(
   id: string,
   title: string,
   badge: string,
   description: string,
-  theme: 'amber' | 'emerald' | 'purple' | 'rose',
+  theme: SystemCoupon['theme'],
   matches: SystemMatch[]
 ): SystemCoupon {
   const odds = matches.map(m => m.odd);
@@ -763,12 +1029,8 @@ function createEvaluatedPastCoupon(
     totalColumns += getSubsets(matches, k).length;
   }
   const cost = totalColumns * 1;
-  const hitIndices = matches.map((m, i) => m.won ? i : -1).filter(i => i !== -1);
-  const hitCount = hitIndices.length;
-  const isWinner = hitCount >= 4;
-  const wonAmount = isWinner ? Number(calcSystemPayout(odds, hitIndices, systemSizes, 1).toFixed(2)) : 0;
-  const profit = Number((wonAmount - cost).toFixed(2));
   const payoutTable = generatePayoutTable(odds, systemSizes, 1);
+  const maxPayout = payoutTable.length > 0 ? payoutTable[payoutTable.length - 1].maxPayout : 0;
 
   return {
     id,
@@ -782,14 +1044,59 @@ function createEvaluatedPastCoupon(
     totalColumns,
     misli: 1,
     cost,
-    minOdds: Math.min(...odds),
-    maxOdds: Math.max(...odds),
-    avgOdds: Number((odds.reduce((a, b) => a + b, 0) / odds.length).toFixed(2)),
+    minOdds: odds.length > 0 ? Math.min(...odds) : 0,
+    maxOdds: odds.length > 0 ? Math.max(...odds) : 0,
+    avgOdds: odds.length > 0 ? Number((odds.reduce((a, b) => a + b, 0) / odds.length).toFixed(2)) : 0,
     matches,
     payoutTable,
-    targetProfitBadge: isWinner 
-      ? `${wonAmount.toLocaleString('tr-TR')} TL KAZANDI (${hitCount}/9 TUTTU)` 
-      : `İADE ALINAMADI (${hitCount}/9 TUTTU)`,
+    targetProfitBadge: `${maxPayout.toLocaleString('tr-TR')} TL Maksimum Hedef`
+  };
+}
+
+function createEvaluatedPastCoupon(
+  id: string,
+  title: string,
+  badge: string,
+  description: string,
+  theme: SystemCoupon['theme'],
+  systemSizes: number[],
+  systemLabel: string,
+  matches: SystemMatch[]
+): SystemCoupon {
+  const odds = matches.map(m => m.odd);
+  const hitIndices = matches.map((m, i) => m.won ? i : -1).filter(i => i !== -1);
+  const hitCount = hitIndices.length;
+  const isWinner = hitCount >= Math.min(...systemSizes);
+
+  let totalColumns = 0;
+  for (const k of systemSizes) {
+    totalColumns += getSubsets(matches, k).length;
+  }
+  const cost = totalColumns * 1;
+  const wonAmount = isWinner ? Number(calcSystemPayout(odds, hitIndices, systemSizes, 1).toFixed(2)) : 0;
+  const profit = Number((wonAmount - cost).toFixed(2));
+  const payoutTable = generatePayoutTable(odds, systemSizes, 1);
+
+  return {
+    id,
+    title,
+    badge,
+    description,
+    theme,
+    systemSizes,
+    systemLabel,
+    totalMatches: matches.length,
+    totalColumns,
+    misli: 1,
+    cost,
+    minOdds: odds.length > 0 ? Math.min(...odds) : 0,
+    maxOdds: odds.length > 0 ? Math.max(...odds) : 0,
+    avgOdds: odds.length > 0 ? Number((odds.reduce((a, b) => a + b, 0) / odds.length).toFixed(2)) : 0,
+    matches,
+    payoutTable,
+    targetProfitBadge: isWinner
+      ? `${wonAmount.toLocaleString('tr-TR')} TL KAZANDI (${hitCount}/${matches.length} TUTTU)`
+      : `İADE ALINAMADI (${hitCount}/${matches.length} TUTTU)`,
     hitCount,
     isWinner,
     wonAmount,
@@ -797,20 +1104,29 @@ function createEvaluatedPastCoupon(
   };
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  const forceRefresh = searchParams.get('force') === '1';
+
   const dates = getIstanbulDates();
   const now = Date.now();
 
-  // 1. Önce hafıza veya kalıcı disk deposunu kontrol et (Sunucu yeniden başlasa bile kupon asla değişmez/kaybolmaz!)
-  if (!cachedSystemResponse || cachedSystemResponse.dateKey !== dates.todayDot) {
+  if (forceRefresh) {
+    cachedSystemResponse = null;
+  }
+
+  // 1. Önce hafıza veya kalıcı disk deposunu kontrol et (Sunucu yeniden başlasa bile gün içi kupon sabit kalır!)
+  if (!forceRefresh && (!cachedSystemResponse || cachedSystemResponse.dateKey !== dates.todayDot || cachedSystemResponse.version !== SCHEMA_VERSION)) {
     const stored = loadStoredPayload(dates.todayDot);
-    if (stored && Array.isArray(stored.coupons) && stored.coupons.length >= 4 && stored.coupons.every((c: any) => Array.isArray(c.matches) && c.matches.length === 9)) {
+    if (stored) {
       cachedSystemResponse = {
+        version: SCHEMA_VERSION,
         dateKey: dates.todayDot,
         timestamp: stored.timestamp || now,
         lastLiveScoreUpdate: 0,
         payload: {
           success: true,
+          version: SCHEMA_VERSION,
           timestamp: stored.timestamp || now,
           date: dates.todayDot,
           coupons: stored.coupons,
@@ -820,13 +1136,10 @@ export async function GET() {
     }
   }
 
-  // Gün boyunca sabit kupon kontrolü: Aynı gün içindeyse kuponlar ve maçlar ASLA değişmez!
-  if (cachedSystemResponse && cachedSystemResponse.dateKey === dates.todayDot) {
-    // Eğer önbellekteki kuponlarda eski, mock (fb_), veya bültende olmayan takımlar kalmışsa derhal temizle!
+  if (cachedSystemResponse && cachedSystemResponse.dateKey === dates.todayDot && cachedSystemResponse.version === SCHEMA_VERSION) {
     const isCorrupted = isCouponCorruptedWithPastMatches(cachedSystemResponse.payload?.coupons);
     const hasBadMatchInCache = isCorrupted || cachedSystemResponse.payload?.coupons?.some((c: any) =>
-      c.matches?.some((m: any) => 
-        m.date !== dates.todayDot || 
+      c.matches?.some((m: any) =>
         String(m.id || '').includes('fb_') ||
         BAD_FALLBACK_TEAMS.includes(m.homeTeam)
       )
@@ -836,13 +1149,12 @@ export async function GET() {
     }
   }
 
-  if (cachedSystemResponse && cachedSystemResponse.dateKey === dates.todayDot) {
+  if (cachedSystemResponse && cachedSystemResponse.dateKey === dates.todayDot && cachedSystemResponse.version === SCHEMA_VERSION) {
     const isCacheHealthy = Array.isArray(cachedSystemResponse.payload?.coupons) &&
-      cachedSystemResponse.payload.coupons.length >= 4 &&
+      cachedSystemResponse.payload.coupons.length >= EXPECTED_COUPON_COUNT &&
       cachedSystemResponse.payload.coupons.every((c: any) => Array.isArray(c.matches) && c.matches.length === 9);
 
     if (isCacheHealthy && now - cachedSystemResponse.timestamp < CACHE_TTL_MS) {
-      // Kupondaki maçlar gün boyunca kesinlikle sabittir.
       const anyMatchStarted = cachedSystemResponse.payload.coupons.some((c: any) =>
         c.matches.some((m: any) => isMatchPast(m.date, m.time))
       );
@@ -853,14 +1165,17 @@ export async function GET() {
           const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 600));
           const liveMatches: any = await Promise.race([fetchMackolikMatches(), timeoutPromise]).catch(() => []);
           if (liveMatches && liveMatches.length > 0) {
-            const matchMap = new Map<string, any>(liveMatches.map((m: any) => [String(m.code || m.id), m]));
+            const matchById = new Map<string, any>(liveMatches.map((m: any) => [getMatchKey(m), m]));
             for (const coupon of cachedSystemResponse.payload.coupons) {
               let hitCount = 0;
               for (const match of coupon.matches) {
-                const live: any = matchMap.get(match.code) || matchMap.get(match.id);
+                const live: any =
+                  (match.matchKey && matchById.get(match.matchKey)) ||
+                  liveMatches.find((lm: any) => matchTeams(lm.homeTeam, match.homeTeam) && matchTeams(lm.awayTeam, match.awayTeam));
                 if (live && live.score && live.score !== '-') {
                   match.score = live.score;
-                  match.won = evaluateScoreWon(match.choice, live.score);
+                  if (live.iyScore) match.iyScore = live.iyScore;
+                  match.won = evaluateScoreWon(match.choice, live.score, match.iyScore);
                 }
                 if (match.won) hitCount++;
               }
@@ -875,10 +1190,9 @@ export async function GET() {
               }
             }
           }
-        } catch (e) {}
+        } catch {}
       }
 
-      // Anında yanıt (< 1ms)!
       return NextResponse.json(cachedSystemResponse.payload);
     } else if (!isCacheHealthy) {
       cachedSystemResponse = null;
@@ -895,697 +1209,696 @@ export async function GET() {
 
     const normalizeDate = (d?: string) => (d || '').replace(/\//g, '.').trim();
 
-    // 1. Bugünün tüm resmi oranlı maçları (Mackolik bülteni):
-    const todayMatches = (liveMatches || []).filter(m => {
+    // 1. Bugünün resmi oranlı maçları (unique matchKey ile deduplicate)
+    const dedupeByKey = (list: any[]) => {
+      const seen = new Set<string>();
+      const out: any[] = [];
+      for (const m of list) {
+        const key = getMatchKey(m);
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(m);
+        }
+      }
+      return out;
+    };
+
+    const todayMatches = dedupeByKey((liveMatches || []).filter(m => {
       const isToday = normalizeDate(m.date) === dates.todayDot;
       const hasAnyRealOdd = !!(parseOdd(m.ms1) || parseOdd(m.ms2) || parseOdd(m.msX) || parseOdd(m.ust25) || parseOdd(m.alt25) || parseOdd(m.kgVar));
       return isToday && m.homeTeam && m.awayTeam && hasAnyRealOdd;
-    });
+    }));
 
-    // 2. Bugünün henüz oynanmamış / başlamamış maçları:
     const todayUnplayed = todayMatches.filter(m => {
       const isFinished = m.status === 'MS' || (m.score && m.score !== '-' && m.score !== '' && !m.isLive);
       const isPast = isMatchPast(m.date, m.time);
       return !isFinished && !isPast;
     });
 
-    // Kupon havuzu: Eğer bugün yeterli oynanmamış maç varsa (en az 18 maç) öncelikle oynanmamışları al.
-    // Aksi halde (akşam saatlerinde veya gün sonuna doğru) günün tüm maçlarını havuz yap.
-    let matchPoolRaw: any[] = [];
-    if (todayUnplayed.length >= 18) {
-      matchPoolRaw = todayUnplayed;
-    } else if (todayMatches.length >= 9) {
-      matchPoolRaw = todayMatches;
-    } else {
-      // Eğer bugün hiç maç yoksa (veya bülten henüz yüklenmemişse), Mackolik bültenindeki yarının gerçek maçlarını al
-      const upcomingReal = (liveMatches || []).filter(m => {
-        const hasAnyRealOdd = !!(parseOdd(m.ms1) || parseOdd(m.ms2) || parseOdd(m.msX) || parseOdd(m.ust25) || parseOdd(m.alt25) || parseOdd(m.kgVar));
-        return m.homeTeam && m.awayTeam && hasAnyRealOdd;
+    const upcomingReal = dedupeByKey((liveMatches || []).filter(m => {
+      const hasAnyRealOdd = !!(parseOdd(m.ms1) || parseOdd(m.ms2) || parseOdd(m.msX) || parseOdd(m.ust25) || parseOdd(m.alt25) || parseOdd(m.kgVar));
+      return m.homeTeam && m.awayTeam && hasAnyRealOdd;
+    }));
+
+    const sortPool = (list: any[]) =>
+      [...list].sort((a, b) => {
+        // Bugünün maçları her zaman yarının maçlarından önde olsun
+        const aToday = normalizeDate(a.date) === dates.todayDot ? 1 : 0;
+        const bToday = normalizeDate(b.date) === dates.todayDot ? 1 : 0;
+        if (aToday !== bToday) return bToday - aToday;
+
+        const pDiff = getMatchPriority(b) - getMatchPriority(a);
+        if (pDiff !== 0) return pDiff;
+        const timeDiff = (a.time || '').localeCompare(b.time || '');
+        if (timeDiff !== 0) return timeDiff;
+        return getMatchKey(a).localeCompare(getMatchKey(b));
       });
-      matchPoolRaw = upcomingReal.length > 0 ? upcomingReal : todayMatches;
+
+    // Birincil havuz: Bugünün oynanmamış maçları (en az 18 ise), yoksa bugünün tüm maçları
+    let primaryPool: any[] = [];
+    if (todayUnplayed.length >= 18) {
+      primaryPool = sortPool(todayUnplayed);
+    } else if (todayMatches.length >= 12) {
+      primaryPool = sortPool(todayMatches);
+    } else {
+      primaryPool = sortPool(upcomingReal.length > 0 ? upcomingReal : todayMatches);
     }
 
-    // Lig önceliği sıralaması: UEFA Şampiyonlar Ligi, UEFA Gençlik, Majör Avrupa ve TSL en başta!
-    const matchPool = [...matchPoolRaw].sort((a, b) => {
-      const pDiff = getMatchPriority(b) - getMatchPriority(a);
-      if (pDiff !== 0) return pDiff;
-      const timeDiff = (a.time || '').localeCompare(b.time || '');
-      if (timeDiff !== 0) return timeDiff;
-      return String(a.code || a.id || '').localeCompare(String(b.code || b.id || ''));
+    // Genişletilmiş yedek havuz (sadece bugünün havuzunda gerçek resmi marketi olan yeterli maç çıkmazsa kullanılır)
+    const extendedPool = sortPool(upcomingReal.length > primaryPool.length ? upcomingReal : primaryPool);
+
+    // Resmi Maçkolik oddspopup oranlarını + Supabase past_matches (~400K maç) analiz profillerini paralel çek!
+    await Promise.all([
+      enrichMatchesWithExtendedOdds(primaryPool, 55),
+      enrichMatchesWithDbProfiles(primaryPool, dates.todayYmd, 55)
+    ]);
+
+    // Eğer birincil havuzda yeterli İY/MS veya Kombo marketli maç yoksa, geniş havuzdan da takviye zenginleştirme yap
+    const richIyMsCount = primaryPool.filter(m => m.extendedOdds?.iyms && Object.keys(m.extendedOdds.iyms).length >= 5).length;
+    const richComboCount = primaryPool.filter(m => m.extendedOdds?.msKgVar || m.extendedOdds?.msOu25).length;
+    if (richIyMsCount < 14 || richComboCount < 14) {
+      await Promise.all([
+        enrichMatchesWithExtendedOdds(extendedPool, 65),
+        enrichMatchesWithDbProfiles(extendedPool, dates.todayYmd, 65)
+      ]);
+    }
+
+    // =============================================================
+    // KUPONLAR ARASI BENZERSİZ MAÇ KİMLİĞİ (matchKey) TAKİBİ
+    // =============================================================
+    const usedChoicesByMatch = new Map<string, Set<string>>();
+    const usedMarketsByMatch = new Map<string, Set<string>>();
+
+    const markUsage = (key: string, choice: string, marketType: string) => {
+      if (!usedChoicesByMatch.has(key)) usedChoicesByMatch.set(key, new Set());
+      if (!usedMarketsByMatch.has(key)) usedMarketsByMatch.set(key, new Set());
+      usedChoicesByMatch.get(key)!.add(choice);
+      usedMarketsByMatch.get(key)!.add(marketType);
+    };
+
+    // Ortak katı + VERİTABANI ANALİZLİ + LİG ÖNCELİKLİ seçim yardımcısı:
+    // Önce Bucket 1 (UEFA / Türkiye / Majör Avrupa), sonra Bucket 2 (Diğer Avrupa / Normal ligler),
+    // Sadece bülten çok azsa son çare Bucket 3 (Cezayir, Mısır vb.).
+    // Her kademedeki adaylar past_matches veritabanı başarı + değer puanına göre sıralanır!
+    const runStrictTierPick = (params: {
+      prefix: string;
+      count: number;
+      minOdd: number;
+      maxOdd: number;
+      hardMin: number;
+      hardMax: number;
+      tierLabel: string;
+      usedInThisCoupon: Set<string>;
+      getOptions: (m: any, isReusePhase: boolean) => CandidateOption[];
+      onPicked?: (m: any, opt: CandidateOption) => void;
+      sortMode?: 'db' | 'lowest';
+    }): SystemMatch[] => {
+      const {
+        prefix,
+        count,
+        minOdd,
+        maxOdd,
+        hardMin,
+        hardMax,
+        tierLabel,
+        usedInThisCoupon,
+        getOptions,
+        onPicked,
+        sortMode = 'db'
+      } = params;
+
+      const picked: SystemMatch[] = [];
+
+      const tryAddRankedFromPool = (
+        pool: any[],
+        lo: number,
+        hi: number,
+        allowReuseAcrossCoupons: boolean,
+        maxLeagueBucket: 1 | 2 | 3
+      ) => {
+        if (picked.length >= count) return;
+
+        const scoredCandidates: Array<{
+          match: any;
+          key: string;
+          option: CandidateOption;
+          dbEval: DbEvaluation;
+          bucket: 1 | 2 | 3;
+          priority: number;
+        }> = [];
+
+        for (const m of pool) {
+          const bucket = getLeagueBucket(m);
+          if (bucket > maxLeagueBucket) continue;
+
+          const key = getMatchKey(m);
+          if (usedInThisCoupon.has(key)) continue;
+
+          const previouslyUsed = usedChoicesByMatch.has(key);
+          if (!allowReuseAcrossCoupons && previouslyUsed) continue;
+
+          const prevChoices = usedChoicesByMatch.get(key);
+          const rawOpts = getOptions(m, previouslyUsed).filter(opt =>
+            opt.odd >= lo &&
+            opt.odd <= hi &&
+            (!prevChoices || !prevChoices.has(opt.choice))
+          );
+
+          if (rawOpts.length === 0) continue;
+
+          const evaluated = rawOpts.map(opt => ({
+            opt,
+            dbEval: evaluateOptionWithDb(m, opt)
+          }));
+
+          evaluated.sort((a, b) => {
+            if (sortMode === 'lowest') {
+              const scoreA = a.dbEval.rankingScore - a.opt.odd * 0.015;
+              const scoreB = b.dbEval.rankingScore - b.opt.odd * 0.015;
+              return scoreB - scoreA;
+            }
+            return b.dbEval.rankingScore - a.dbEval.rankingScore;
+          });
+
+          const best = evaluated[0];
+          scoredCandidates.push({
+            match: m,
+            key,
+            option: best.opt,
+            dbEval: best.dbEval,
+            bucket,
+            priority: getMatchPriority(m)
+          });
+        }
+
+        scoredCandidates.sort((a, b) => {
+          if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+          if (sortMode === 'lowest') {
+            const sA = a.dbEval.rankingScore - a.option.odd * 0.015;
+            const sB = b.dbEval.rankingScore - b.option.odd * 0.015;
+            if (Math.abs(sB - sA) > 0.02) return sB - sA;
+            return a.option.odd - b.option.odd;
+          }
+          const leagueBonusA = a.priority >= 20000 ? 0.08 : (a.priority >= 10000 ? 0.03 : 0);
+          const leagueBonusB = b.priority >= 20000 ? 0.08 : (b.priority >= 10000 ? 0.03 : 0);
+          const totalA = a.dbEval.rankingScore + leagueBonusA;
+          const totalB = b.dbEval.rankingScore + leagueBonusB;
+          if (Math.abs(totalB - totalA) > 0.005) return totalB - totalA;
+          return b.priority - a.priority;
+        });
+
+        for (const cand of scoredCandidates) {
+          if (picked.length >= count) break;
+          if (usedInThisCoupon.has(cand.key)) continue;
+
+          const stillValid = getOptions(cand.match, usedChoicesByMatch.has(cand.key)).some(
+            o => o.choice === cand.option.choice
+          );
+          if (!stillValid) continue;
+
+          usedInThisCoupon.add(cand.key);
+          markUsage(cand.key, cand.option.choice, cand.option.marketType);
+          if (onPicked) onPicked(cand.match, cand.option);
+
+          const hasRealDb = cand.dbEval.sampleSize >= 10;
+          const analysisReason = hasRealDb
+            ? `DB Analizi: Benzer oranlı ${cand.dbEval.sampleSize} geçmiş maçta %${cand.dbEval.hitRatePct} tuttu (${cand.dbEval.hitCount}/${cand.dbEval.sampleSize}) · Değer: ${cand.dbEval.valueScore.toFixed(2)}x`
+            : cand.option.reason;
+
+          picked.push({
+            id: `${prefix}_${cand.key}_${picked.length}`,
+            matchKey: cand.key,
+            code: String(cand.match.code || cand.match.id || '70000'),
+            homeTeam: cand.match.homeTeam,
+            awayTeam: cand.match.awayTeam,
+            league: cand.match.league || 'Futbol',
+            date: cand.match.date || dates.todayDot,
+            time: cand.match.time || '20:00',
+            marketType: cand.option.marketType,
+            marketName: cand.option.marketName,
+            choice: cand.option.choice,
+            odd: Number(cand.option.odd.toFixed(2)),
+            tierLabel,
+            dbSampleSize: hasRealDb ? cand.dbEval.sampleSize : undefined,
+            dbHitRate: hasRealDb ? cand.dbEval.hitRatePct : undefined,
+            dbValueScore: hasRealDb ? cand.dbEval.valueScore : undefined,
+            reason: analysisReason,
+            score: cand.match.score && cand.match.score !== '-' ? cand.match.score : undefined,
+            iyScore: cand.match.iyScore || undefined,
+            won: cand.match.score && cand.match.score !== '-' ? evaluateScoreWon(cand.option.choice, cand.match.score, cand.match.iyScore) : undefined
+          });
+        }
+      };
+
+      // AŞAMA 1: SADECE UEFA / Türkiye / Majör Avrupa (Bucket 1) sonra Diğer Avrupa (Bucket 2) + yeni maç + TAM aralık
+      tryAddRankedFromPool(primaryPool, minOdd, maxOdd, false, 1);
+      if (picked.length < count) tryAddRankedFromPool(primaryPool, minOdd, maxOdd, false, 2);
+
+      // AŞAMA 2: Bucket 1 & 2 içinde (farklı tercih şartıyla) + TAM aralık
+      if (picked.length < count) tryAddRankedFromPool(primaryPool, minOdd, maxOdd, true, 1);
+      if (picked.length < count) tryAddRankedFromPool(primaryPool, minOdd, maxOdd, true, 2);
+
+      // AŞAMA 3: Geniş bültende Bucket 1 & 2 + TAM aralık
+      if (picked.length < count && extendedPool !== primaryPool) {
+        tryAddRankedFromPool(extendedPool, minOdd, maxOdd, false, 1);
+        tryAddRankedFromPool(extendedPool, minOdd, maxOdd, false, 2);
+        tryAddRankedFromPool(extendedPool, minOdd, maxOdd, true, 2);
+      }
+
+      // AŞAMA 4: Bucket 1 & 2 içinde kuponun KESİN [hardMin, hardMax] aralığında kal
+      if (picked.length < count) {
+        tryAddRankedFromPool(primaryPool, hardMin, hardMax, false, 2);
+        tryAddRankedFromPool(primaryPool, hardMin, hardMax, true, 2);
+      }
+
+      // AŞAMA 5 (SON ÇARE): Sadece bültende Avrupa/Türkiye maçı yetmediyse Bucket 3 (Cezayir, Mısır vb.) devreye girer
+      if (picked.length < count) {
+        tryAddRankedFromPool(primaryPool, minOdd, maxOdd, false, 3);
+        tryAddRankedFromPool(primaryPool, minOdd, maxOdd, true, 3);
+      }
+      if (picked.length < count) {
+        tryAddRankedFromPool(primaryPool, hardMin, hardMax, true, 3);
+      }
+      if (picked.length < count && extendedPool !== primaryPool) {
+        tryAddRankedFromPool(extendedPool, hardMin, hardMax, true, 3);
+      }
+
+      return picked;
+    };
+
+    // =============================================================
+    // 1. SİSTEM KUPONU: MAÇ SONUCU ODAKLI (1.80 - 4.00)
+    // - 2 Maç: 1.80 - 2.00
+    // - 2 Maç: 2.01 - 3.00
+    // - 5 Maç: 3.10 - 4.00
+    // =============================================================
+    const usedC1 = new Set<string>();
+    let c1MsXCount = 0;
+    const MAX_C1_MS_X = 2;
+
+    const c1Opts = (m: any, allowX: boolean) => {
+      const opts = getMsOptions(m, allowX && c1MsXCount < MAX_C1_MS_X);
+      // MS 1 / MS 2 öncelikli olsun, MS X sadece gerekirse
+      return opts.sort((a, b) => (a.choice === 'MS X' ? 1 : 0) - (b.choice === 'MS X' ? 1 : 0));
+    };
+
+    const c1Tier1 = runStrictTierPick({
+      prefix: 'sys1_t1',
+      count: 2,
+      minOdd: 1.80,
+      maxOdd: 2.00,
+      hardMin: 1.80,
+      hardMax: 4.00,
+      tierLabel: '1.80 - 2.00 Denge',
+      usedInThisCoupon: usedC1,
+      getOptions: (m) => c1Opts(m, false),
+      onPicked: (_, opt) => { if (opt.choice === 'MS X') c1MsXCount++; }
     });
 
-    // =============================================================
-    // KUPONLAR ARASI ÇAPRAZ EŞLEŞTİRME VE ÇEŞİTLİLİK TAKİBİ
-    // =============================================================
-    // Kural:
-    // 1. Kuponlar öncelikle tamamen FARKLI maçlardan seçilir.
-    // 2. Eğer bülten darsa ve aynı maç kullanılırsa:
-    //    - Asla aynı tercih (ör: iki kuponda da 3.5 Üst) OLAMAZ!
-    //    - Biri Maç Sonucu (MS) ise diğeri mutlaka Gol (Alt/Üst) veya İY/MS olur!
-    // =============================================================
-    const matchUsageAcrossCoupons = new Map<string, {
-      coupon1Choice?: string;
-      coupon1Market?: string;
-      coupon2Choice?: string;
-      coupon2Market?: string;
-      coupon3Choice?: string;
-      coupon3Market?: string;
-      coupon4Choice?: string;
-      coupon4Market?: string;
-    }>();
+    const c1Tier2 = runStrictTierPick({
+      prefix: 'sys1_t2',
+      count: 2,
+      minOdd: 2.01,
+      maxOdd: 3.00,
+      hardMin: 1.80,
+      hardMax: 4.00,
+      tierLabel: '2.01 - 3.00 Değer',
+      usedInThisCoupon: usedC1,
+      getOptions: (m) => c1Opts(m, true),
+      onPicked: (_, opt) => { if (opt.choice === 'MS X') c1MsXCount++; }
+    });
+
+    const c1Tier3 = runStrictTierPick({
+      prefix: 'sys1_t3',
+      count: 5,
+      minOdd: 3.10,
+      maxOdd: 4.00,
+      hardMin: 1.80,
+      hardMax: 4.00,
+      tierLabel: '3.10 - 4.00 Hedef',
+      usedInThisCoupon: usedC1,
+      getOptions: (m) => c1Opts(m, true),
+      onPicked: (_, opt) => { if (opt.choice === 'MS X') c1MsXCount++; }
+    });
+
+    const c1Matches = [...c1Tier1, ...c1Tier2, ...c1Tier3];
+    const coupon1 = buildSystemCoupon(
+      'kupon-1',
+      '1. Sistem Kuponu (Maç Sonucu Odaklı)',
+      '336 TL / MAÇ SONUCU (1.80 - 4.00)',
+      '2 Maç (1.80-2.00) + 2 Maç (2.01-3.00) + 5 Maç (3.10-4.00) resmi MS 1, MS X, MS 2 sistem modeli.',
+      'amber',
+      c1Matches
+    );
 
     // =============================================================
-    // 1. SİSTEM KUPONU (SİSTEM 4, 5, 6 - 9 MAÇ - MAÇ SONUCU ODAKLI)
+    // 2. SİSTEM KUPONU: GOL & KG ODAKLI (1.80 - 6.00)
+    // - SADECE: 2.5 ÜST, 3.5 ÜST, 4.5 ÜST, KG VAR, KG YOK (ALT YOK!)
+    // - 2 Maç: 1.80 - 2.20
+    // - 2 Maç: 2.40 - 3.00
+    // - 5 Maç: 3.10 - 6.00
     // =============================================================
-    const usedMatchCodesC1 = new Set<string>();
-    let coupon1MsXCount = 0;
-    const MAX_COUPON_MS_X = 1; // Kupon genelinde EN FAZLA 1 adet MS X
+    const usedC2 = new Set<string>();
 
-    const pickMsMatches = (count: number, minOdd: number, maxOdd: number, allowMsXInTier: boolean = false): SystemMatch[] => {
-      const selected: SystemMatch[] = [];
+    const c2Tier1 = runStrictTierPick({
+      prefix: 'sys2_t1',
+      count: 2,
+      minOdd: 1.80,
+      maxOdd: 2.20,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '1.80 - 2.20 Denge',
+      usedInThisCoupon: usedC2,
+      getOptions: (m) => getCoupon2GoalOptions(m)
+    });
 
-      const addMatch = (m: any, c: MsCandidate) => {
-        const code = String(m.code || m.id || '70000');
-        usedMatchCodesC1.add(code);
-        if (c.choice === 'MS X') {
-          coupon1MsXCount++;
-        }
-        matchUsageAcrossCoupons.set(code, {
-          coupon1Choice: c.choice,
-          coupon1Market: 'ms'
-        });
-        selected.push({
-          id: `sys1_${code}_${selected.length}`,
-          code,
-          homeTeam: m.homeTeam,
-          awayTeam: m.awayTeam,
-          league: m.league || 'Futbol',
-          date: m.date || dates.todayDot,
-          time: m.time || '20:00',
-          marketType: 'ms',
-          marketName: 'Maç Sonucu',
-          choice: c.choice,
-          odd: c.odd,
-          reason: c.reason,
-          score: m.score && m.score !== '-' ? m.score : undefined,
-          won: m.score && m.score !== '-' ? evaluateScoreWon(c.choice, m.score) : undefined
-        });
-      };
+    const c2Tier2 = runStrictTierPick({
+      prefix: 'sys2_t2',
+      count: 2,
+      minOdd: 2.40,
+      maxOdd: 3.00,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '2.40 - 3.00 Değer',
+      usedInThisCoupon: usedC2,
+      getOptions: (m) => getCoupon2GoalOptions(m)
+    });
 
-      for (const m of matchPool) {
-        if (selected.length >= count) break;
-        const code = String(m.code || m.id);
-        if (usedMatchCodesC1.has(code)) continue;
-        
-        const canPickX = allowMsXInTier && coupon1MsXCount < MAX_COUPON_MS_X;
-        const c = findMsChoiceInRange(m, minOdd, maxOdd, canPickX);
-        if (c) addMatch(m, c);
-      }
+    const c2Tier3 = runStrictTierPick({
+      prefix: 'sys2_t3',
+      count: 5,
+      minOdd: 3.10,
+      maxOdd: 6.00,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '3.10 - 6.00 Sürpriz',
+      usedInThisCoupon: usedC2,
+      getOptions: (m) => getCoupon2GoalOptions(m)
+    });
 
-      if (selected.length < count) {
-        const wideMin = Math.max(1.30, minOdd - 0.25);
-        const wideMax = maxOdd + 0.50;
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC1.has(code)) continue;
-
-          const canPickX = allowMsXInTier && coupon1MsXCount < MAX_COUPON_MS_X;
-          const c = findMsChoiceInRange(m, wideMin, wideMax, canPickX);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC1.has(code)) continue;
-
-          const canPickX = allowMsXInTier && coupon1MsXCount < MAX_COUPON_MS_X;
-          const c = findMsChoiceInRange(m, 1.20, 8.00, canPickX);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      return selected;
-    };
-
-    const tier1Matches = pickMsMatches(2, 1.80, 2.20, false);
-    const tier2Matches = pickMsMatches(2, 2.40, 3.00, false);
-    const tier3Matches = pickMsMatches(5, 3.10, 6.00, true);
-
-    let c1Matches = [...tier1Matches, ...tier2Matches, ...tier3Matches];
-    if (c1Matches.length < 9) {
-      const needed = 9 - c1Matches.length;
-      const extra = pickMsMatches(needed, 1.25, 8.00, coupon1MsXCount < MAX_COUPON_MS_X);
-      c1Matches = [...c1Matches, ...extra];
-    }
-
-    const odds1 = c1Matches.map(m => m.odd);
-    const systemSizes1 = [4, 5, 6];
-    let totalColumns1 = 0;
-    for (const k of systemSizes1) {
-      totalColumns1 += getSubsets(c1Matches, k).length;
-    }
-    const cost1 = totalColumns1 * 1;
-    const payoutTable1 = generatePayoutTable(odds1, systemSizes1, 1);
-    const maxPayout1 = payoutTable1.length > 0 ? payoutTable1[payoutTable1.length - 1].maxPayout : 0;
-
-    const coupon1: SystemCoupon = {
-      id: 'kupon-1',
-      title: '1. Sistem Kuponu (Sistem 4, 5, 6 - Maç Sonucu)',
-      badge: '336 TL / MAÇ SONUCU ODAKLI',
-      description: '2 Maç (1.80-2.20) + 2 Maç (2.40-3.00) + 5 Maç (3.10-6.00) Maç Sonucu (MS 1, X, 2) sistem modeli.',
-      theme: 'amber',
-      systemSizes: systemSizes1,
-      systemLabel: 'Sistem 4, 5, 6',
-      totalMatches: c1Matches.length,
-      totalColumns: totalColumns1,
-      misli: 1,
-      cost: cost1,
-      minOdds: odds1.length > 0 ? Math.min(...odds1) : 0,
-      maxOdds: odds1.length > 0 ? Math.max(...odds1) : 0,
-      avgOdds: odds1.length > 0 ? Number((odds1.reduce((a, b) => a + b, 0) / odds1.length).toFixed(2)) : 0,
-      matches: c1Matches,
-      payoutTable: payoutTable1,
-      targetProfitBadge: `${maxPayout1.toLocaleString('tr-TR')} TL Maksimum Hedef`
-    };
+    const c2Matches = [...c2Tier1, ...c2Tier2, ...c2Tier3];
+    const coupon2 = buildSystemCoupon(
+      'kupon-2',
+      '2. Sistem Kuponu (Gol & KG Odaklı)',
+      '336 TL / GOL & KG (1.80 - 6.00)',
+      '2 Maç (1.80-2.20) + 2 Maç (2.40-3.00) + 5 Maç (3.10-6.00) — 2.5 Üst, 3.5 Üst, 4.5 Üst ve KG Var/Yok.',
+      'emerald',
+      c2Matches
+    );
 
     // =============================================================
-    // 2. SİSTEM KUPONU (SİSTEM 4, 5, 6 - 9 MAÇ - GOL & KG ODAKLI)
+    // 3. SİSTEM KUPONU: KARMA / HİBRİT (1.80 - 6.00)
+    // - Tercihler: MS 1-X-2 & 2.5 / 3.5 Alt-Üst
+    // - Tüm 9 maç kesinlikle 1.80 - 6.00 arasında (5 MS + 4 Gol dengeli dağılım)
     // =============================================================
-    // Kural:
-    // - Kupon 1'den FARKLI maçlar öncelikli seçilir.
-    // - Aynı maç olursa mutlaka Gol/KG (farklı bahis) olmak zorundadır.
-    // =============================================================
-    const usedMatchCodesC2 = new Set<string>();
+    const usedC3 = new Set<string>();
+    let c3MsXCount = 0;
+    const MAX_C3_MS_X = 2;
 
-    const pickGoalMatches = (count: number, minOdd: number, maxOdd: number): SystemMatch[] => {
-      const selected: SystemMatch[] = [];
+    const c3MsLow = runStrictTierPick({
+      prefix: 'sys3_ms1',
+      count: 2,
+      minOdd: 1.80,
+      maxOdd: 2.50,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '1.80 - 6.00 Karma MS',
+      usedInThisCoupon: usedC3,
+      getOptions: (m) => getCoupon3HybridOptions(m, 'ms', false),
+      onPicked: (_, opt) => { if (opt.choice === 'MS X') c3MsXCount++; }
+    });
 
-      const addMatch = (m: any, c: GoalCandidate) => {
-        const code = String(m.code || m.id || '70000');
-        usedMatchCodesC2.add(code);
-        const existing = matchUsageAcrossCoupons.get(code) || {};
-        matchUsageAcrossCoupons.set(code, {
-          ...existing,
-          coupon2Choice: c.choice,
-          coupon2Market: 'goals'
-        });
-        selected.push({
-          id: `sys2_${code}_${selected.length}`,
-          code,
-          homeTeam: m.homeTeam,
-          awayTeam: m.awayTeam,
-          league: m.league || 'Futbol',
-          date: m.date || dates.todayDot,
-          time: m.time || '20:00',
-          marketType: 'goals',
-          marketName: c.marketName,
-          choice: c.choice,
-          odd: c.odd,
-          reason: c.reason,
-          score: m.score && m.score !== '-' ? m.score : undefined,
-          won: m.score && m.score !== '-' ? evaluateScoreWon(c.choice, m.score) : undefined
-        });
-      };
+    const c3GoalLow = runStrictTierPick({
+      prefix: 'sys3_gl1',
+      count: 2,
+      minOdd: 1.80,
+      maxOdd: 2.60,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '1.80 - 6.00 Karma Gol',
+      usedInThisCoupon: usedC3,
+      getOptions: (m) => getCoupon3HybridOptions(m, 'goals', false)
+    });
 
-      // 1. Aşama: Kupon 1'de HİÇ kullanılmamış yepyeni maçları seç (Farklı maç önceliği)
-      for (const m of matchPool) {
-        if (selected.length >= count) break;
-        const code = String(m.code || m.id);
-        if (usedMatchCodesC2.has(code)) continue;
-        if (matchUsageAcrossCoupons.has(code)) continue; // Kupon 1'de varsa ilk aşamada atla
+    const c3MsHigh = runStrictTierPick({
+      prefix: 'sys3_ms2',
+      count: 3,
+      minOdd: 2.60,
+      maxOdd: 6.00,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '1.80 - 6.00 Karma MS',
+      usedInThisCoupon: usedC3,
+      getOptions: (m) => getCoupon3HybridOptions(m, 'ms', c3MsXCount < MAX_C3_MS_X),
+      onPicked: (_, opt) => { if (opt.choice === 'MS X') c3MsXCount++; }
+    });
 
-        const c = findGoalChoiceInRange(m, minOdd, maxOdd);
-        if (c) addMatch(m, c);
-      }
+    const c3GoalHigh = runStrictTierPick({
+      prefix: 'sys3_gl2',
+      count: 2,
+      minOdd: 2.65,
+      maxOdd: 6.00,
+      hardMin: 1.80,
+      hardMax: 6.00,
+      tierLabel: '1.80 - 6.00 Karma Gol',
+      usedInThisCoupon: usedC3,
+      getOptions: (m) => getCoupon3HybridOptions(m, 'goals', false)
+    });
 
-      // 2. Aşama: Genişletilmiş oran aralığında kullanılmamış bülten maçları
-      if (selected.length < count) {
-        const wideMin = Math.max(1.35, minOdd - 0.25);
-        const wideMax = maxOdd + 0.50;
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC2.has(code)) continue;
-          if (matchUsageAcrossCoupons.has(code)) continue;
-
-          const c = findGoalChoiceInRange(m, wideMin, wideMax);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      // 3. Aşama: Eğer bülten darsa, Kupon 1'deki maçlardan sadece GOL bahsi olarak (Kupon 1 MS idi) ekle (Farklı bahis zorunluluğu)
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC2.has(code)) continue;
-
-          const existing = matchUsageAcrossCoupons.get(code);
-          const c = findGoalChoiceInRange(m, minOdd, maxOdd) || findGoalChoiceInRange(m, 1.35, 6.50);
-          // Eğer aynı maç kullanılacaksa, tercihi Kupon 1 ile ASLA aynı olamaz!
-          if (c && (!existing || existing.coupon1Choice !== c.choice)) {
-            addMatch(m, c);
-          }
-        }
-      }
-
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC2.has(code)) continue;
-
-          const c = findGoalChoiceInRange(m, 1.20, 7.50);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      return selected;
-    };
-
-    const tier1GoalMatches = pickGoalMatches(2, 1.80, 2.20);
-    const tier2GoalMatches = pickGoalMatches(2, 2.40, 3.00);
-    const tier3GoalMatches = pickGoalMatches(5, 3.10, 6.00);
-
-    let c2Matches = [...tier1GoalMatches, ...tier2GoalMatches, ...tier3GoalMatches];
-    if (c2Matches.length < 9) {
-      const needed = 9 - c2Matches.length;
-      const extra = pickGoalMatches(needed, 1.25, 7.50);
-      c2Matches = [...c2Matches, ...extra];
-    }
-
-    const odds2 = c2Matches.map(m => m.odd);
-    const systemSizes2 = [4, 5, 6];
-    let totalColumns2 = 0;
-    for (const k of systemSizes2) {
-      totalColumns2 += getSubsets(c2Matches, k).length;
-    }
-    const cost2 = totalColumns2 * 1;
-    const payoutTable2 = generatePayoutTable(odds2, systemSizes2, 1);
-    const maxPayout2 = payoutTable2.length > 0 ? payoutTable2[payoutTable2.length - 1].maxPayout : 0;
-
-    const coupon2: SystemCoupon = {
-      id: 'kupon-2',
-      title: '2. Sistem Kuponu (Sistem 4, 5, 6 - Gol / KG Odaklı)',
-      badge: '336 TL / GOL & KG ODAKLI',
-      description: '2.5 - 3.5 - 4.5 Alt/Üst ve KG Var/Yok resmi oranlarından oluşan 9 maçlık sistem modeli.',
-      theme: 'emerald',
-      systemSizes: systemSizes2,
-      systemLabel: 'Sistem 4, 5, 6',
-      totalMatches: c2Matches.length,
-      totalColumns: totalColumns2,
-      misli: 1,
-      cost: cost2,
-      minOdds: odds2.length > 0 ? Math.min(...odds2) : 0,
-      maxOdds: odds2.length > 0 ? Math.max(...odds2) : 0,
-      avgOdds: odds2.length > 0 ? Number((odds2.reduce((a, b) => a + b, 0) / odds2.length).toFixed(2)) : 0,
-      matches: c2Matches,
-      payoutTable: payoutTable2,
-      targetProfitBadge: `${maxPayout2.toLocaleString('tr-TR')} TL Maksimum Hedef`
-    };
-
-    // =============================================================
-    // 3. SİSTEM KUPONU (SİSTEM 4, 5, 6 - 9 MAÇ - HİBRİT / KARMA)
-    // =============================================================
-    // Kural:
-    // - Kupon 1 ve Kupon 2'den FARKLI maçlar öncelikli seçilir.
-    // - Eğer aynı maç kullanılırsa:
-    //   * Kupon 1'deki maçsa (MS), Kupon 3'te mutlaka GOL (2.5/3.5 Alt-Üst) olur!
-    //   * Kupon 2'deki maçsa (Gol), Kupon 3'te mutlaka MS (1, X, 2) olur!
-    //   * Asla aynı maçın aynı tercihi tekrarlanmaz!
-    // - Oranlar 1.80 ile 3.50 arasında kalır.
-    // =============================================================
-    const usedMatchCodesC3 = new Set<string>();
-    let coupon3MsXCount = 0;
-    const MAX_COUPON3_MS_X = 1;
-
-    const pickHybridMatches = (count: number, preferMarket: 'ms' | 'goals'): SystemMatch[] => {
-      const selected: SystemMatch[] = [];
-
-      const addMatch = (m: any, c: HybridCandidate) => {
-        const code = String(m.code || m.id || '70000');
-        usedMatchCodesC3.add(code);
-        if (c.choice === 'MS X') {
-          coupon3MsXCount++;
-        }
-        const existing = matchUsageAcrossCoupons.get(code) || {};
-        matchUsageAcrossCoupons.set(code, {
-          ...existing,
-          coupon3Choice: c.choice,
-          coupon3Market: c.marketType
-        });
-        selected.push({
-          id: `sys3_${code}_${selected.length}`,
-          code,
-          homeTeam: m.homeTeam,
-          awayTeam: m.awayTeam,
-          league: m.league || 'Futbol',
-          date: m.date || dates.todayDot,
-          time: m.time || '20:00',
-          marketType: c.marketType,
-          marketName: c.marketName,
-          choice: c.choice,
-          odd: c.odd,
-          reason: c.reason,
-          score: m.score && m.score !== '-' ? m.score : undefined,
-          won: m.score && m.score !== '-' ? evaluateScoreWon(c.choice, m.score) : undefined
-        });
-      };
-
-      // 1. Aşama: Kupon 1 ve Kupon 2'de HİÇ kullanılmamış yepyeni maçları seç (Farklı maç önceliği)
-      for (const m of matchPool) {
-        if (selected.length >= count) break;
-        const code = String(m.code || m.id);
-        if (usedMatchCodesC3.has(code)) continue;
-        if (matchUsageAcrossCoupons.has(code)) continue; // Diğer kuponlardaki maçları ilk aşamada atla
-
-        const canPickX = coupon3MsXCount < MAX_COUPON3_MS_X;
-        const c = findHybridChoiceInRange(m, 1.80, 3.50, preferMarket, canPickX);
-        if (c) addMatch(m, c);
-      }
-
-      // 2. Aşama: Genişletilmiş oran aralığında kullanılmamış maçlar
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC3.has(code)) continue;
-          if (matchUsageAcrossCoupons.has(code)) continue;
-
-          const canPickX = coupon3MsXCount < MAX_COUPON3_MS_X;
-          const c = findHybridChoiceInRange(m, 1.65, 3.80, preferMarket, canPickX);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      // 3. Aşama: Çapraz kurala göre seç (Biri MS ise diğeri Gol, asla aynı tercih yok)
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC3.has(code)) continue;
-
-          const existing = matchUsageAcrossCoupons.get(code);
-          if (existing) {
-            // Eğer maç hem Kupon 1'de hem Kupon 2'de varsa 3. kupona koyma
-            if (existing.coupon1Choice && existing.coupon2Choice) continue;
-
-            // Kupon 1'de MS olarak seçildiyse -> Kupon 3'te sadece GOL olabilir
-            if (existing.coupon1Choice && !existing.coupon2Choice) {
-              const canPickX = false;
-              const c = findHybridChoiceInRange(m, 1.80, 3.50, 'goals', canPickX);
-              if (c && c.marketType === 'goals' && c.choice !== existing.coupon1Choice) {
-                addMatch(m, c);
-              }
-            }
-            // Kupon 2'de GOL olarak seçildiyse -> Kupon 3'te sadece MS olabilir
-            else if (existing.coupon2Choice && !existing.coupon1Choice) {
-              const canPickX = coupon3MsXCount < MAX_COUPON3_MS_X;
-              const c = findHybridChoiceInRange(m, 1.80, 3.50, 'ms', canPickX);
-              if (c && c.marketType === 'ms' && c.choice !== existing.coupon2Choice) {
-                addMatch(m, c);
-              }
-            }
-          } else {
-            const canPickX = coupon3MsXCount < MAX_COUPON3_MS_X;
-            const c = findHybridChoiceInRange(m, 1.80, 3.50, preferMarket, canPickX);
-            if (c) addMatch(m, c);
-          }
-        }
-      }
-
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC3.has(code)) continue;
-
-          const canPickX = coupon3MsXCount < MAX_COUPON3_MS_X;
-          const c = findHybridChoiceInRange(m, 1.25, 4.50, preferMarket, canPickX);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      return selected;
-    };
-
-    const msPart = pickHybridMatches(5, 'ms');
-    const goalsPart = pickHybridMatches(4, 'goals');
-    let c3Matches = [...msPart, ...goalsPart];
-
+    let c3Matches = [...c3MsLow, ...c3GoalLow, ...c3MsHigh, ...c3GoalHigh];
     if (c3Matches.length < 9) {
-      const needed = 9 - c3Matches.length;
-      const extra = pickHybridMatches(needed, 'ms');
+      const extra = runStrictTierPick({
+        prefix: 'sys3_ext',
+        count: 9 - c3Matches.length,
+        minOdd: 1.80,
+        maxOdd: 6.00,
+        hardMin: 1.80,
+        hardMax: 6.00,
+        tierLabel: '1.80 - 6.00 Karma',
+        usedInThisCoupon: usedC3,
+        getOptions: (m) => getCoupon3HybridOptions(m, 'any', c3MsXCount < MAX_C3_MS_X)
+      });
       c3Matches = [...c3Matches, ...extra];
     }
 
-    const odds3 = c3Matches.map(m => m.odd);
-    const systemSizes3 = [4, 5, 6];
-    let totalColumns3 = 0;
-    for (const k of systemSizes3) {
-      totalColumns3 += getSubsets(c3Matches, k).length;
-    }
-    const cost3 = totalColumns3 * 1;
-    const payoutTable3 = generatePayoutTable(odds3, systemSizes3, 1);
-    const maxPayout3 = payoutTable3.length > 0 ? payoutTable3[payoutTable3.length - 1].maxPayout : 0;
-
-    const coupon3: SystemCoupon = {
-      id: 'kupon-3',
-      title: '3. Sistem Kuponu (Sistem 4, 5, 6 - Karma / Hibrit)',
-      badge: '336 TL / KARMA HİBRİT',
-      description: 'MS 1-X-2 ile 2.5 ve 3.5 Alt/Üst oranlarının (1.80 - 3.50 arası) harmanlandığı 9 maçlık sistem modeli.',
-      theme: 'purple',
-      systemSizes: systemSizes3,
-      systemLabel: 'Sistem 4, 5, 6',
-      totalMatches: c3Matches.length,
-      totalColumns: totalColumns3,
-      misli: 1,
-      cost: cost3,
-      minOdds: odds3.length > 0 ? Math.min(...odds3) : 0,
-      maxOdds: odds3.length > 0 ? Math.max(...odds3) : 0,
-      avgOdds: odds3.length > 0 ? Number((odds3.reduce((a, b) => a + b, 0) / odds3.length).toFixed(2)) : 0,
-      matches: c3Matches,
-      payoutTable: payoutTable3,
-      targetProfitBadge: `${maxPayout3.toLocaleString('tr-TR')} TL Maksimum Hedef`
-    };
+    const coupon3 = buildSystemCoupon(
+      'kupon-3',
+      '3. Sistem Kuponu (Karma / Hibrit)',
+      '336 TL / KARMA HİBRİT (1.80 - 6.00)',
+      'MS 1-X-2 ile 2.5 ve 3.5 Alt/Üst resmi oranlarının (1.80 - 6.00 arası) harmanlandığı 9 maçlık sistem modeli.',
+      'purple',
+      c3Matches
+    );
 
     // =============================================================
-    // 4. SİSTEM KUPONU (SİSTEM 4, 5, 6 - 9 MAÇ - İY / MS ODAKLI)
+    // 4. SİSTEM KUPONU: İY / MS ODAKLI (SADECE GERÇEK RESMİ ORANLAR, 2.00+)
+    // - KESİN KURAL (1 + 1 + 7):
+    //   * 1 Maç: 1/2 veya 2/1
+    //   * 1 Maç: 1/0 veya 2/0
+    //   * 7 Maç: Diğerleri (1/1, 2/2, 0/1, 0/2, 0/0) — tümü 2.00 ve üzeri!
     // =============================================================
-    // Kural:
-    // - İlk Yarı / Maç Sonu (1/1, X/1, 2/2, X/2, 1/X, 2/X vb.)
-    // - Kupon 1, 2 ve 3'ten FARKLI maçlar öncelikli seçilir.
-    // - SADECE bugün oynanacak ve popüler/Avrupa liglerindeki maçlar!
-    // - 2 Maç Denge (2.00 - 2.80) + 3 Maç Değer (2.85 - 5.00) + 4 Maç Sürpriz (5.10 - 16.00)
-    // =============================================================
-    const usedMatchCodesC4 = new Set<string>();
+    const usedC4 = new Set<string>();
 
-    // Kupon 4 için bültendeki Avrupa ve 1. Lig maçlarının resmi İddaa İY/MS oranlarını oddspopup'tan çek:
-    await enrichMatchesWithIyMs(matchPool);
+    // 7 adet diğer İY/MS tercihleri (dengeli kademeli, 2.00+)
+    const c4Other1 = runStrictTierPick({
+      prefix: 'sys4_d1',
+      count: 2,
+      minOdd: 2.00,
+      maxOdd: 3.40,
+      hardMin: 2.00,
+      hardMax: 25.00,
+      tierLabel: 'İY/MS Denge (2.00+)',
+      usedInThisCoupon: usedC4,
+      getOptions: (m) => getRealIyMsOptions(m, ['1/1', '2/2'])
+    });
 
-    const pickIyMsMatches = (
-      count: number,
-      minOdd: number,
-      maxOdd: number,
-      preferredChoices?: string[]
-    ): SystemMatch[] => {
-      const selected: SystemMatch[] = [];
+    const c4Other2 = runStrictTierPick({
+      prefix: 'sys4_d2',
+      count: 3,
+      minOdd: 3.45,
+      maxOdd: 6.50,
+      hardMin: 2.00,
+      hardMax: 25.00,
+      tierLabel: 'İY/MS Değer (2.00+)',
+      usedInThisCoupon: usedC4,
+      getOptions: (m) => getRealIyMsOptions(m, ['1/1', '2/2', '0/1', '0/2', '0/0'])
+    });
 
-      const addMatch = (m: any, c: IyMsCandidate) => {
-        const code = String(m.code || m.id || '70000');
-        usedMatchCodesC4.add(code);
-        const existing = matchUsageAcrossCoupons.get(code) || {};
-        matchUsageAcrossCoupons.set(code, {
-          ...existing,
-          coupon4Choice: c.choice,
-          coupon4Market: 'iyms'
-        });
-        selected.push({
-          id: `sys4_${code}_${selected.length}`,
-          code,
-          homeTeam: m.homeTeam,
-          awayTeam: m.awayTeam,
-          league: m.league || 'Futbol',
-          date: m.date || dates.todayDot,
-          time: m.time || '20:00',
-          marketType: 'iyms',
-          marketName: c.marketName,
-          choice: c.choice,
-          odd: c.odd,
-          reason: c.reason,
-          score: m.score && m.score !== '-' ? m.score : undefined,
-          iyScore: m.iyScore || undefined,
-          won: m.score && m.score !== '-' ? evaluateScoreWon(c.choice, m.score, m.iyScore) : undefined
-        });
-      };
+    const c4Other3 = runStrictTierPick({
+      prefix: 'sys4_d3',
+      count: 2,
+      minOdd: 6.55,
+      maxOdd: 18.00,
+      hardMin: 2.00,
+      hardMax: 25.00,
+      tierLabel: 'İY/MS Sürpriz (2.00+)',
+      usedInThisCoupon: usedC4,
+      getOptions: (m) => getRealIyMsOptions(m, ['0/1', '0/2', '0/0', '1/1', '2/2'])
+    });
 
-      // 1. Aşama: Kupon 1, 2, 3'te hiç kullanılmamış kaliteli maçları seç (Farklı maç garantisi)
-      for (const m of matchPool) {
-        if (selected.length >= count) break;
-        const code = String(m.code || m.id);
-        if (usedMatchCodesC4.has(code)) continue;
-        if (matchUsageAcrossCoupons.has(code)) continue;
+    // Tam 1 adet 1/0 veya 2/0
+    const c4OneZero = runStrictTierPick({
+      prefix: 'sys4_10',
+      count: 1,
+      minOdd: 2.00,
+      maxOdd: 20.00,
+      hardMin: 2.00,
+      hardMax: 40.00,
+      tierLabel: '1/0 veya 2/0 Özel',
+      usedInThisCoupon: usedC4,
+      getOptions: (m) => getRealIyMsOptions(m, ['1/0', '2/0']),
+      sortMode: 'lowest'
+    });
 
-        const c = findIyMsChoiceInRange(m, minOdd, maxOdd, preferredChoices);
-        if (c) addMatch(m, c);
-      }
+    // Tam 1 adet 1/2 veya 2/1
+    const c4Reversal = runStrictTierPick({
+      prefix: 'sys4_12',
+      count: 1,
+      minOdd: 2.00,
+      maxOdd: 35.00,
+      hardMin: 2.00,
+      hardMax: 60.00,
+      tierLabel: '1/2 veya 2/1 Ters Çevirme',
+      usedInThisCoupon: usedC4,
+      getOptions: (m) => getRealIyMsOptions(m, ['1/2', '2/1']),
+      sortMode: 'lowest'
+    });
 
-      // 2. Aşama: Genişletilmiş oran aralığında kullanılmamış bülten maçları
-      if (selected.length < count) {
-        const wideMin = Math.max(1.80, minOdd - 0.40);
-        const wideMax = maxOdd + 1.50;
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC4.has(code)) continue;
-          if (matchUsageAcrossCoupons.has(code)) continue;
-
-          const c = findIyMsChoiceInRange(m, wideMin, wideMax, preferredChoices);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      // 3. Aşama: Bülten azaldığında diğer kuponlardaki maçlardan sadece İY/MS bahsi olarak ekle (İY/MS tercihi asla diğer kuponlarla çakışmaz)
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC4.has(code)) continue;
-
-          const existing = matchUsageAcrossCoupons.get(code);
-          const c = findIyMsChoiceInRange(m, minOdd, maxOdd, preferredChoices) || findIyMsChoiceInRange(m, 1.80, 20.00);
-          if (c && (!existing || (existing.coupon1Choice !== c.choice && existing.coupon2Choice !== c.choice && existing.coupon3Choice !== c.choice))) {
-            addMatch(m, c);
-          }
-        }
-      }
-
-      if (selected.length < count) {
-        for (const m of matchPool) {
-          if (selected.length >= count) break;
-          const code = String(m.code || m.id);
-          if (usedMatchCodesC4.has(code)) continue;
-
-          const c = findIyMsChoiceInRange(m, 1.50, 25.00, preferredChoices) || findIyMsChoiceInRange(m, 1.25, 35.00);
-          if (c) addMatch(m, c);
-        }
-      }
-
-      return selected;
-    };
-
-    const tier1IyMsMatches = pickIyMsMatches(2, 2.00, 2.80, ['1/1', '2/2']);
-    const tier2IyMsMatches = pickIyMsMatches(3, 2.85, 5.00, ['1/1', '2/2', 'X/1', 'X/2']);
-    const tier3IyMsMatches = pickIyMsMatches(4, 5.10, 16.00, ['X/1', 'X/2', 'X/X', '1/X', '2/X']);
-
-    let c4Matches = [...tier1IyMsMatches, ...tier2IyMsMatches, ...tier3IyMsMatches];
+    let c4Matches = [...c4Other1, ...c4Other2, ...c4Other3, ...c4OneZero, ...c4Reversal];
     if (c4Matches.length < 9) {
-      const needed = 9 - c4Matches.length;
-      const extra = pickIyMsMatches(needed, 1.50, 25.00);
+      const extra = runStrictTierPick({
+        prefix: 'sys4_ext',
+        count: 9 - c4Matches.length,
+        minOdd: 2.00,
+        maxOdd: 18.00,
+        hardMin: 2.00,
+        hardMax: 35.00,
+        tierLabel: 'İY/MS (2.00+)',
+        usedInThisCoupon: usedC4,
+        getOptions: (m) => getRealIyMsOptions(m, ['1/1', '2/2', '0/1', '0/2', '0/0'])
+      });
       c4Matches = [...c4Matches, ...extra];
     }
 
-    const odds4 = c4Matches.map(m => m.odd);
-    const systemSizes4 = [4, 5, 6];
-    let totalColumns4 = 0;
-    for (const k of systemSizes4) {
-      totalColumns4 += getSubsets(c4Matches, k).length;
+    const coupon4 = buildSystemCoupon(
+      'kupon-4',
+      '4. Sistem Kuponu (İY / MS Odaklı)',
+      '336 TL / İY / MS (2.00+ RESMİ)',
+      '1 adet 1/2-2/1 + 1 adet 1/0-2/0 + 7 adet diğer resmi İY/MS (1/1, 2/2, 0/1, 0/2, 0/0) — tamamı 2.00 ve üzeri.',
+      'rose',
+      c4Matches
+    );
+
+    // =============================================================
+    // 5. SİSTEM KUPONU (YENİ): KOMBO (MS & KG VAR + MS & 2.5 ALT/ÜST)
+    // - SADECE GERÇEK RESMİ ORANLAR (2.20 - 9.50)
+    // - 2 Maç (Denge): 2.20 - 3.20
+    // - 3 Maç (Değer): 3.25 - 5.00
+    // - 4 Maç (Yüksek Getiri): 5.05 - 9.50
+    // - Hem MS & KG VAR hem MS & 2.5 Alt/Üst dengeli karışım!
+    // =============================================================
+    const usedC5 = new Set<string>();
+
+    const c5Tier1 = runStrictTierPick({
+      prefix: 'sys5_t1',
+      count: 2,
+      minOdd: 2.20,
+      maxOdd: 3.20,
+      hardMin: 2.20,
+      hardMax: 9.50,
+      tierLabel: '2.20 - 3.20 Denge',
+      usedInThisCoupon: usedC5,
+      getOptions: (m) => getRealComboOptions(m, 'msOu25')
+    });
+
+    const c5Tier2Kg = runStrictTierPick({
+      prefix: 'sys5_t2a',
+      count: 2,
+      minOdd: 3.25,
+      maxOdd: 5.00,
+      hardMin: 2.20,
+      hardMax: 9.50,
+      tierLabel: '3.25 - 5.00 Değer',
+      usedInThisCoupon: usedC5,
+      getOptions: (m) => getRealComboOptions(m, 'msKg')
+    });
+
+    const c5Tier2Ou = runStrictTierPick({
+      prefix: 'sys5_t2b',
+      count: 1,
+      minOdd: 3.25,
+      maxOdd: 5.00,
+      hardMin: 2.20,
+      hardMax: 9.50,
+      tierLabel: '3.25 - 5.00 Değer',
+      usedInThisCoupon: usedC5,
+      getOptions: (m) => getRealComboOptions(m, 'msOu25')
+    });
+
+    const c5Tier3Kg = runStrictTierPick({
+      prefix: 'sys5_t3a',
+      count: 2,
+      minOdd: 5.05,
+      maxOdd: 9.50,
+      hardMin: 2.20,
+      hardMax: 9.50,
+      tierLabel: '5.05 - 9.50 Yüksek Getiri',
+      usedInThisCoupon: usedC5,
+      getOptions: (m) => getRealComboOptions(m, 'msKg')
+    });
+
+    const c5Tier3Ou = runStrictTierPick({
+      prefix: 'sys5_t3b',
+      count: 2,
+      minOdd: 5.05,
+      maxOdd: 9.50,
+      hardMin: 2.20,
+      hardMax: 9.50,
+      tierLabel: '5.05 - 9.50 Yüksek Getiri',
+      usedInThisCoupon: usedC5,
+      getOptions: (m) => getRealComboOptions(m, 'msOu25')
+    });
+
+    let c5Matches = [...c5Tier1, ...c5Tier2Kg, ...c5Tier2Ou, ...c5Tier3Kg, ...c5Tier3Ou];
+    if (c5Matches.length < 9) {
+      const extra = runStrictTierPick({
+        prefix: 'sys5_ext',
+        count: 9 - c5Matches.length,
+        minOdd: 2.20,
+        maxOdd: 9.50,
+        hardMin: 2.20,
+        hardMax: 12.00,
+        tierLabel: 'Kombo (2.20+)',
+        usedInThisCoupon: usedC5,
+        getOptions: (m) => getRealComboOptions(m, 'any')
+      });
+      c5Matches = [...c5Matches, ...extra];
     }
-    const cost4 = totalColumns4 * 1;
-    const payoutTable4 = generatePayoutTable(odds4, systemSizes4, 1);
-    const maxPayout4 = payoutTable4.length > 0 ? payoutTable4[payoutTable4.length - 1].maxPayout : 0;
 
-    const coupon4: SystemCoupon = {
-      id: 'kupon-4',
-      title: '4. Sistem Kuponu (Sistem 4, 5, 6 - İY / MS Odaklı)',
-      badge: '336 TL / İY / MS ODAKLI',
-      description: 'İlk Yarı / Maç Sonu (1/1, X/1, 2/2, X/2, 1/X vb.) yüksek getiri potansiyelli 9 maçlık sistem modeli.',
-      theme: 'rose',
-      systemSizes: systemSizes4,
-      systemLabel: 'Sistem 4, 5, 6',
-      totalMatches: c4Matches.length,
-      totalColumns: totalColumns4,
-      misli: 1,
-      cost: cost4,
-      minOdds: odds4.length > 0 ? Math.min(...odds4) : 0,
-      maxOdds: odds4.length > 0 ? Math.max(...odds4) : 0,
-      avgOdds: odds4.length > 0 ? Number((odds4.reduce((a, b) => a + b, 0) / odds4.length).toFixed(2)) : 0,
-      matches: c4Matches,
-      payoutTable: payoutTable4,
-      targetProfitBadge: `${maxPayout4.toLocaleString('tr-TR')} TL Maksimum Hedef`
-    };
+    const coupon5 = buildSystemCoupon(
+      'kupon-5',
+      '5. Sistem Kuponu (MS & KG Var / 2.5 Alt-Üst)',
+      '336 TL / KOMBO (2.20 - 9.50)',
+      '2 Maç (2.20-3.20) + 3 Maç (3.25-5.00) + 4 Maç (5.05-9.50) — resmi MS & KG Var ile MS & 2.5 Alt/Üst komboları.',
+      'cyan',
+      c5Matches
+    );
 
-    const todayCoupons: SystemCoupon[] = [coupon1, coupon2, coupon3, coupon4];
+    const todayCoupons: SystemCoupon[] = [coupon1, coupon2, coupon3, coupon4, coupon5];
 
-    // Günün 4 kuponunu kalıcı depoya kaydet
-    if (todayCoupons.length >= 4 && todayCoupons.every(c => c.matches.length === 9)) {
+    // Günün 5 kuponunu kalıcı depoya kaydet
+    if (todayCoupons.length >= EXPECTED_COUPON_COUNT && todayCoupons.every(c => c.matches.length === 9)) {
       saveStoredCoupons(dates.todayDot, todayCoupons);
     }
 
     // -------------------------------------------------------------
-    // DÜNÜN DEĞERLENDİRİLMİŞ SİSTEM KUPONLARI (14.10.2026 UEFA & T1L)
+    // DÜNÜN DEĞERLENDİRİLMİŞ SİSTEM KUPONLARI
     // -------------------------------------------------------------
-    function createEvaluatedPastCoupon(
-      id: string,
-      title: string,
-      badge: string,
-      description: string,
-      theme: 'amber' | 'emerald' | 'purple' | 'cyan' | 'indigo' | 'rose' | 'blue',
-      systemSizes: number[],
-      systemLabel: string,
-      matches: SystemMatch[]
-    ): SystemCoupon {
-      const odds = matches.map(m => m.odd);
-      const hitIndices = matches.map((m, i) => m.won ? i : -1).filter(i => i !== -1);
-      const hitCount = hitIndices.length;
-      const isWinner = hitCount >= Math.min(...systemSizes);
-
-      let totalColumns = 0;
-      for (const k of systemSizes) {
-        totalColumns += getSubsets(matches, k).length;
-      }
-      const cost = totalColumns * 1;
-      const wonAmount = isWinner ? Number(calcSystemPayout(odds, hitIndices, systemSizes, 1).toFixed(2)) : 0;
-      const profit = Number((wonAmount - cost).toFixed(2));
-      const payoutTable = generatePayoutTable(odds, systemSizes, 1);
-
-      return {
-        id,
-        title,
-        badge,
-        description,
-        theme,
-        systemSizes,
-        systemLabel,
-        totalMatches: matches.length,
-        totalColumns,
-        misli: 1,
-        cost,
-        minOdds: odds.length > 0 ? Math.min(...odds) : 0,
-        maxOdds: odds.length > 0 ? Math.max(...odds) : 0,
-        avgOdds: odds.length > 0 ? Number((odds.reduce((a, b) => a + b, 0) / odds.length).toFixed(2)) : 0,
-        matches,
-        payoutTable,
-        targetProfitBadge: isWinner 
-          ? `${wonAmount.toLocaleString('tr-TR')} TL KAZANDI (${hitCount}/${matches.length} TUTTU)` 
-          : `İADE ALINAMADI (${hitCount}/${matches.length} TUTTU)`,
-        hitCount,
-        isWinner,
-        wonAmount,
-        profit
-      };
-    }
-
     let pastCoupons: SystemCoupon[] = [];
     let evaluatedYesterdayDateDot = dates.yesterdayDot;
     let evaluatedYesterdayFormatted = dates.formattedYesterday;
 
     try {
-      // 1. Dünün Gerçekleşen Resmi Maçlarını Supabase'den Çek
       let pastDbMatches: any[] = [];
       if (supabase) {
         const res: any = await supabase
@@ -1596,7 +1909,6 @@ export async function GET() {
 
         pastDbMatches = res?.data || [];
 
-        // Eğer dün maç sayısı azsa Mackolik'ten anında sync etmeyi dene
         if (!pastDbMatches || pastDbMatches.length < 15) {
           try {
             const { fetchAndSyncDay } = await import('@/app/api/cron/sync-results/route');
@@ -1607,10 +1919,9 @@ export async function GET() {
               .eq('match_date', dates.yesterdayYmd)
               .not('ms_score', 'is', null);
             pastDbMatches = refetchRes?.data || [];
-          } catch(e) {}
+          } catch {}
         }
 
-        // Eğer hala yoksa past_matches tablosundaki en son tarihi al
         if (!pastDbMatches || pastDbMatches.length < 15) {
           const latestRes: any = await supabase
             .from('past_matches')
@@ -1636,20 +1947,17 @@ export async function GET() {
         }
       }
 
-      // 2. Dün verilen gerçek kuponlar sistem deposunda var mı?
-      const storedYesterday = loadStoredCoupons(dates.yesterdayDot);
+      // Dün kaydedilmiş orijinal kuponlar varsa (eski 4'lü veya yeni 5'li) değiştirmeden dürüstçe değerlendir
+      const storedYesterday = loadStoredCoupons(dates.yesterdayDot, false);
 
       if (storedYesterday && storedYesterday.length >= 4 && storedYesterday.every(c => Array.isArray(c.matches) && c.matches.length === 9)) {
-        // CASE 1: Dün kullanıcıya sunulmuş orijinal kuponlar var.
-        // KESİN KURAL: Orijinal tahminler (m.choice) ve oranlar (m.odd) ASLA DEĞİŞTİRİLEMEZ!
-        // Resmi skor eşleştirilir ve tuttu/yattı dürüstçe değerlendirilir.
         const evaluatedList: SystemCoupon[] = [];
 
         for (const sc of storedYesterday) {
           const evaluatedMatches: SystemMatch[] = sc.matches.map((m) => {
-            const dbM = pastDbMatches.find(p => 
+            const dbM = pastDbMatches.find(p =>
               (matchTeams(p.home_team, m.homeTeam) && matchTeams(p.away_team, m.awayTeam)) ||
-              matchTeams(p.home_team, m.homeTeam) || 
+              matchTeams(p.home_team, m.homeTeam) ||
               matchTeams(p.away_team, m.awayTeam)
             );
 
@@ -1663,33 +1971,31 @@ export async function GET() {
               score,
               iyScore,
               won,
-              reason: hasFinished 
-                ? `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})` 
+              reason: hasFinished
+                ? `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
                 : 'Maç sonucu henüz girilmedi'
             };
           });
 
-          const evaluatedCoupon = createEvaluatedPastCoupon(
-            sc.id,
-            sc.title,
-            `${dates.yesterdayDot} DEĞERLENDİRİLDİ`,
-            sc.description,
-            sc.theme,
-            sc.systemSizes || [4, 5, 6],
-            sc.systemLabel || 'Sistem 4, 5, 6',
-            evaluatedMatches
+          evaluatedList.push(
+            createEvaluatedPastCoupon(
+              sc.id,
+              sc.title,
+              `${dates.yesterdayDot} DEĞERLENDİRİLDİ`,
+              sc.description,
+              sc.theme,
+              sc.systemSizes || [4, 5, 6],
+              sc.systemLabel || 'Sistem 4, 5, 6',
+              evaluatedMatches
+            )
           );
-          evaluatedList.push(evaluatedCoupon);
         }
 
         pastCoupons = evaluatedList;
-        saveStoredCoupons(dates.yesterdayDot, pastCoupons);
       } else if (pastDbMatches && pastDbMatches.length >= 9) {
-        // CASE 2: Depoda dünkü kupon henüz yoksa (ilk gün veya silinmişse):
-        // KESİN KURAL: Asla biten skora bakarak tahmin seçilmez! (Skora göre tahmin hilesi YASAKTIR)
-        // Tahminler maç önü oranlarına göre objektif olarak belirlenir, ardından dürüstçe değerlendirilir.
-        const PRIORITY_LEAGUES = ['TSL', 'T1L', 'İNG', 'İNCL', 'İTA', 'İSP', 'ALM', 'FRA', 'HOL', 'POR', 'ŞMP', 'AVL', 'AVKL'];
-        const sorted = [...pastDbMatches].sort((a, b) => {
+        // Depoda dünkü kupon yoksa, maç önü gerçek oranlarına göre dürüstçe (skora bakmadan!) oran aralıklarına uygun örnek değerlendirme üret
+        const PRIORITY_LEAGUES = ['TSL', 'T1L', 'İNG', 'İNP', 'İNCL', 'İTA', 'İSP', 'ALM', 'FRA', 'HOL', 'POR', 'ŞMP', 'AVL', 'AVKL'];
+        const sortedPast = [...pastDbMatches].sort((a, b) => {
           const aP = PRIORITY_LEAGUES.indexOf(a.league);
           const bP = PRIORITY_LEAGUES.indexOf(b.league);
           if (aP !== -1 && bP !== -1) return aP - bP;
@@ -1698,156 +2004,143 @@ export async function GET() {
           return (a.league || '').localeCompare(b.league || '');
         });
 
-        // Maç önü oranlarına göre objektif tahmin üreteçleri (Sonuca bakmaz!)
-        const predictPreMatchMS = (m: any, variant: number = 0): 'MS 1' | 'MS X' | 'MS 2' => {
-          const o1 = parseOdd(m.ms_1_odd) ?? 99;
-          const oX = parseOdd(m.ms_0_odd) ?? 99;
-          const o2 = parseOdd(m.ms_2_odd) ?? 99;
-
-          if (variant === 1 && oX <= 3.35 && Math.abs(o1 - o2) < 0.6) return 'MS X';
-          if (o1 <= 2.20 && o1 <= o2) return 'MS 1';
-          if (o2 <= 2.20 && o2 < o1) return 'MS 2';
-          if (oX <= 3.25 && Math.abs(o1 - o2) < 0.5) return 'MS X';
-          return o1 <= o2 ? 'MS 1' : 'MS 2';
-        };
-
-        const predictPreMatchOU = (m: any, variant: number = 0): '2.5 ÜST' | '2.5 ALT' | 'KG VAR' => {
-          const oUst = parseOdd(m.ust_25_odd) ?? 99;
-          const oAlt = parseOdd(m.alt_25_odd) ?? 99;
-          const oKg = parseOdd(m.kg_var_odd) ?? 99;
-
-          if (variant === 1 && oKg <= 1.95) return 'KG VAR';
-          if (variant === 2 && oAlt <= 2.05) return '2.5 ALT';
-          if (oUst <= 1.85) return '2.5 ÜST';
-          if (oKg <= 1.85 && oKg < oAlt) return 'KG VAR';
-          if (oAlt <= 1.95) return '2.5 ALT';
-          return oUst <= oAlt ? '2.5 ÜST' : '2.5 ALT';
-        };
-
-        const predictPreMatchIYMS = (m: any): string => {
-          const o1 = parseOdd(m.ms_1_odd) ?? 99;
-          const o2 = parseOdd(m.ms_2_odd) ?? 99;
-          if (o1 <= 1.70) return '1/1';
-          if (o2 <= 1.70) return '2/2';
-          if (o1 <= 2.20) return 'X/1';
-          if (o2 <= 2.20) return 'X/2';
-          return 'X/X';
-        };
-
-        const buildSysMatch = (m: any, preferredChoice: string, marketType: 'ms' | 'goals' | 'iyms', fallbackOdd: number): SystemMatch => {
-          const score = m.ms_score ? String(m.ms_score).replace('-', ' - ') : '0 - 0';
-          const won = evaluateScoreWon(preferredChoice, m.ms_score || '0-0', m.iy_score);
-
-          let odd = fallbackOdd;
-          if (preferredChoice === 'MS 1' && m.ms_1_odd) odd = Number(m.ms_1_odd);
-          else if (preferredChoice === 'MS 2' && m.ms_2_odd) odd = Number(m.ms_2_odd);
-          else if ((preferredChoice === 'MS 0' || preferredChoice === 'MS X') && m.ms_0_odd) odd = Number(m.ms_0_odd);
-          else if (preferredChoice === '2.5 ÜST' && m.ust_25_odd) odd = Number(m.ust_25_odd);
-          else if (preferredChoice === '2.5 ALT' && m.alt_25_odd) odd = Number(m.alt_25_odd);
-          else if (preferredChoice === 'KG VAR' && m.kg_var_odd) odd = Number(m.kg_var_odd);
-
-          if (!odd || isNaN(odd) || odd <= 1.05) odd = fallbackOdd;
-
-          const marketName = marketType === 'goals' ? 'Toplam Gol' : (marketType === 'iyms' ? 'İlk Yarı / Maç Sonu' : 'Maç Sonucu');
-
-          return {
-            id: `past_sys_${m.id || Math.random()}`,
-            code: String(m.id || '80000').slice(0, 5),
-            homeTeam: m.home_team,
-            awayTeam: m.away_team,
-            league: m.league || 'Lig',
-            date: evaluatedYesterdayDateDot,
-            time: (m.match_time || '20:00').slice(0, 5),
-            marketType,
-            marketName,
-            choice: preferredChoice,
-            odd,
-            score,
-            iyScore: m.iy_score || undefined,
-            won,
-            reason: `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
+        const pickPastInRange = (
+          used: Set<string>,
+          count: number,
+          minOdd: number,
+          maxOdd: number,
+          extractor: (m: any) => Array<{ choice: string; odd: number; marketType: SystemMatch['marketType']; marketName: string }>
+        ): SystemMatch[] => {
+          const out: SystemMatch[] = [];
+          const runPass = (lo: number, hi: number) => {
+            for (const m of sortedPast) {
+              if (out.length >= count) break;
+              const key = String(m.id || `${m.home_team}_${m.away_team}`);
+              if (used.has(key)) continue;
+              const opts = extractor(m).filter(o => o.odd >= lo && o.odd <= hi);
+              if (opts.length === 0) continue;
+              const chosen = sortByMidpoint(opts, minOdd, maxOdd)[0];
+              used.add(key);
+              const score = m.ms_score ? String(m.ms_score).replace('-', ' - ') : '0 - 0';
+              const won = evaluateScoreWon(chosen.choice, m.ms_score || '0-0', m.iy_score);
+              out.push({
+                id: `past_${key}_${out.length}`,
+                code: String(m.id || '80000').slice(0, 5),
+                homeTeam: m.home_team,
+                awayTeam: m.away_team,
+                league: m.league || 'Lig',
+                date: evaluatedYesterdayDateDot,
+                time: (m.match_time || '20:00').slice(0, 5),
+                marketType: chosen.marketType,
+                marketName: chosen.marketName,
+                choice: chosen.choice,
+                odd: Number(chosen.odd.toFixed(2)),
+                score,
+                iyScore: m.iy_score || undefined,
+                won,
+                reason: `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
+              });
+            }
           };
+          runPass(minOdd, maxOdd);
+          if (out.length < count) runPass(Math.max(1.80, minOdd - 0.30), maxOdd + 1.00);
+          return out;
         };
 
-        // 4 kupon için 9'ar maçlık havuzlar
-        const getBatch = (startIdx: number) => {
-          const list: any[] = [];
-          for (let i = 0; i < 9; i++) {
-            list.push(sorted[(startIdx + i) % sorted.length]);
-          }
+        const pastMsExtractor = (m: any) => {
+          const list: Array<{ choice: string; odd: number; marketType: 'ms'; marketName: string }> = [];
+          const o1 = parseOdd(m.ms_1_odd);
+          const oX = parseOdd(m.ms_0_odd);
+          const o2 = parseOdd(m.ms_2_odd);
+          if (o1) list.push({ choice: 'MS 1', odd: o1, marketType: 'ms', marketName: 'Maç Sonucu' });
+          if (o2) list.push({ choice: 'MS 2', odd: o2, marketType: 'ms', marketName: 'Maç Sonucu' });
+          if (oX) list.push({ choice: 'MS X', odd: oX, marketType: 'ms', marketName: 'Maç Sonucu' });
           return list;
         };
 
-        // Kupon 1: MS Odaklı (Sistem 4, 5, 6)
-        const pastC1Matches: SystemMatch[] = getBatch(0).map((m, idx) => 
-          buildSysMatch(m, predictPreMatchMS(m, idx % 3 === 2 ? 1 : 0), 'ms', idx % 2 === 0 ? 1.65 : 2.15)
-        );
+        const pastGoalExtractor = (m: any) => {
+          const list: Array<{ choice: string; odd: number; marketType: 'goals'; marketName: string }> = [];
+          const u25 = parseOdd(m.ust_25_odd);
+          const u35 = parseOdd(m.ust_35_odd);
+          const kgV = parseOdd(m.kg_var_odd);
+          const kgY = parseOdd(m.kg_yok_odd);
+          if (u25) list.push({ choice: '2.5 ÜST', odd: u25, marketType: 'goals', marketName: 'Toplam Gol' });
+          if (u35) list.push({ choice: '3.5 ÜST', odd: u35, marketType: 'goals', marketName: 'Toplam Gol' });
+          if (kgV) list.push({ choice: 'KG VAR', odd: kgV, marketType: 'goals', marketName: 'Karşılıklı Gol' });
+          if (kgY) list.push({ choice: 'KG YOK', odd: kgY, marketType: 'goals', marketName: 'Karşılıklı Gol' });
+          return list;
+        };
 
-        // Kupon 2: Gol / KG Odaklı (Sistem 4, 5, 6)
-        const pastC2Matches: SystemMatch[] = getBatch(3).map((m, idx) => 
-          buildSysMatch(m, predictPreMatchOU(m, idx % 3), 'goals', idx % 2 === 0 ? 1.75 : 1.85)
-        );
+        const pastHybridExtractor = (m: any) => {
+          const list: Array<{ choice: string; odd: number; marketType: 'ms' | 'goals'; marketName: string }> = [...pastMsExtractor(m)];
+          const u25 = parseOdd(m.ust_25_odd);
+          const a25 = parseOdd(m.alt_25_odd);
+          const u35 = parseOdd(m.ust_35_odd);
+          if (u25) list.push({ choice: '2.5 ÜST', odd: u25, marketType: 'goals', marketName: 'Toplam Gol' });
+          if (a25) list.push({ choice: '2.5 ALT', odd: a25, marketType: 'goals', marketName: 'Toplam Gol' });
+          if (u35) list.push({ choice: '3.5 ÜST', odd: u35, marketType: 'goals', marketName: 'Toplam Gol' });
+          return list;
+        };
 
-        // Kupon 3: Karma / Hibrit (Sistem 4, 5, 6)
-        const pastC3Matches: SystemMatch[] = getBatch(6).map((m, idx) => 
-          idx % 2 === 0 
-            ? buildSysMatch(m, predictPreMatchMS(m, 0), 'ms', 1.95)
-            : buildSysMatch(m, predictPreMatchOU(m, 0), 'goals', 1.80)
-        );
+        const usedP1 = new Set<string>();
+        const pastC1 = [
+          ...pickPastInRange(usedP1, 2, 1.80, 2.00, pastMsExtractor),
+          ...pickPastInRange(usedP1, 2, 2.01, 3.00, pastMsExtractor),
+          ...pickPastInRange(usedP1, 5, 3.10, 4.00, pastMsExtractor)
+        ];
 
-        // Kupon 4: İY / MS & Sürpriz (Sistem 4, 5, 6)
-        const pastC4Matches: SystemMatch[] = getBatch(9).map((m, idx) => 
-          idx % 3 === 0 
-            ? buildSysMatch(m, predictPreMatchIYMS(m), 'iyms', 3.20)
-            : (idx % 3 === 1 ? buildSysMatch(m, predictPreMatchMS(m, 0), 'ms', 2.30) : buildSysMatch(m, predictPreMatchOU(m, 0), 'goals', 1.90))
-        );
+        const usedP2 = new Set<string>();
+        const pastC2 = [
+          ...pickPastInRange(usedP2, 2, 1.80, 2.20, pastGoalExtractor),
+          ...pickPastInRange(usedP2, 2, 2.40, 3.00, pastGoalExtractor),
+          ...pickPastInRange(usedP2, 5, 3.10, 6.00, pastGoalExtractor)
+        ];
 
-        const pastCoupon1 = createEvaluatedPastCoupon(
-          'past-kupon-1',
-          '1. Sistem Kuponu (Dün - Maç Sonucu Odaklı)',
-          `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
-          'Dün resmi bültendeki Maç Sonucu (MS) açılış oranlarından oluşan 9 maçlık Sistem 4, 5, 6 sonuçları.',
-          'amber',
-          [4, 5, 6],
-          'Sistem 4, 5, 6',
-          pastC1Matches
-        );
+        const usedP3 = new Set<string>();
+        const pastC3 = pickPastInRange(usedP3, 9, 1.80, 6.00, pastHybridExtractor);
 
-        const pastCoupon2 = createEvaluatedPastCoupon(
-          'past-kupon-2',
-          '2. Sistem Kuponu (Dün - Gol / KG Odaklı)',
-          `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
-          'Dün resmi bültendeki 2.5 Alt/Üst ve KG açılış oranlarından oluşan 9 maçlık Sistem 4, 5, 6 sonuçları.',
-          'emerald',
-          [4, 5, 6],
-          'Sistem 4, 5, 6',
-          pastC2Matches
-        );
-
-        const pastCoupon3 = createEvaluatedPastCoupon(
-          'past-kupon-3',
-          '3. Sistem Kuponu (Dün - Karma / Hibrit)',
-          `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
-          'Dün bültendeki MS 1-X-2 ile 2.5 ve 3.5 Alt/Üst açılış oranlarından oluşan 9 maçlık Sistem 4, 5, 6 sonuçları.',
-          'purple',
-          [4, 5, 6],
-          'Sistem 4, 5, 6',
-          pastC3Matches
-        );
-
-        const pastCoupon4 = createEvaluatedPastCoupon(
-          'past-kupon-4',
-          '4. Sistem Kuponu (Dün - İY / MS Odaklı)',
-          `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
-          'Dün bültendeki İlk Yarı / Maç Sonu oranlarından oluşan 9 maçlık Sistem 4, 5, 6 sonuçları.',
-          'rose',
-          [4, 5, 6],
-          'Sistem 4, 5, 6',
-          pastC4Matches
-        );
-
-        pastCoupons = [pastCoupon1, pastCoupon2, pastCoupon3, pastCoupon4];
-        saveStoredCoupons(evaluatedYesterdayDateDot, pastCoupons);
+        if (pastC1.length === 9) {
+          pastCoupons.push(
+            createEvaluatedPastCoupon(
+              'past-kupon-1',
+              '1. Sistem Kuponu (Dün - Maç Sonucu)',
+              `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
+              'Dün resmi Maç Sonucu (1.80-4.00) kuralıyla üretilen 9 maçlık Sistem 4, 5, 6 sonucu.',
+              'amber',
+              [4, 5, 6],
+              'Sistem 4, 5, 6',
+              pastC1
+            )
+          );
+        }
+        if (pastC2.length === 9) {
+          pastCoupons.push(
+            createEvaluatedPastCoupon(
+              'past-kupon-2',
+              '2. Sistem Kuponu (Dün - Gol & KG)',
+              `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
+              'Dün resmi Gol & KG (1.80-6.00) kuralıyla üretilen 9 maçlık Sistem 4, 5, 6 sonucu.',
+              'emerald',
+              [4, 5, 6],
+              'Sistem 4, 5, 6',
+              pastC2
+            )
+          );
+        }
+        if (pastC3.length === 9) {
+          pastCoupons.push(
+            createEvaluatedPastCoupon(
+              'past-kupon-3',
+              '3. Sistem Kuponu (Dün - Karma / Hibrit)',
+              `${evaluatedYesterdayDateDot} DEĞERLENDİRİLDİ`,
+              'Dün resmi MS + 2.5/3.5 Alt-Üst (1.80-6.00) kuralıyla üretilen 9 maçlık Sistem 4, 5, 6 sonucu.',
+              'purple',
+              [4, 5, 6],
+              'Sistem 4, 5, 6',
+              pastC3
+            )
+          );
+        }
       }
     } catch (e) {
       console.warn('System past evaluation error:', e);
@@ -1870,15 +2163,16 @@ export async function GET() {
 
     const payload = {
       success: true,
+      version: SCHEMA_VERSION,
       timestamp: Date.now(),
       date: dates.todayDot,
       coupons: todayCoupons,
       yesterday: yesterdaySummary
     };
 
-    // Cache ve diske kalıcı kaydet (4 kupon da tamamsa)
-    if (todayCoupons.length >= 4 && todayCoupons.every(c => c.matches.length === 9)) {
+    if (todayCoupons.length >= EXPECTED_COUPON_COUNT && todayCoupons.every(c => c.matches.length === 9)) {
       cachedSystemResponse = {
+        version: SCHEMA_VERSION,
         dateKey: dates.todayDot,
         timestamp: Date.now(),
         lastLiveScoreUpdate: Date.now(),

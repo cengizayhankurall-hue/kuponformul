@@ -29,16 +29,21 @@ import { supabase, isMockMode, mockService, dbService } from '@/lib/supabase';
 
 interface SystemMatch {
   id: string;
+  matchKey?: string;
   code: string;
   homeTeam: string;
   awayTeam: string;
   league: string;
   date: string;
   time: string;
-  marketType?: 'ms' | 'goals' | 'iyms';
+  marketType?: 'ms' | 'goals' | 'iyms' | 'combo';
   marketName?: string;
   choice: string;
   odd: number;
+  tierLabel?: string;
+  dbSampleSize?: number;
+  dbHitRate?: number;
+  dbValueScore?: number;
   reason?: string;
   score?: string;
   iyScore?: string;
@@ -90,6 +95,7 @@ interface YesterdaySummary {
 
 interface ApiResponse {
   success: boolean;
+  version?: number;
   timestamp: number;
   date: string;
   coupons: SystemCoupon[];
@@ -146,7 +152,7 @@ export default function SistemKuponlariPage() {
         dYesterday.setDate(dYesterday.getDate() - 1);
         const [yy, ym, yd] = dYesterday.toISOString().split('T')[0].split('-');
         const yesterdayDot = `${yd}.${ym}.${yy}`;
-        if (parsed && parsed.date === todayDot && parsed.yesterday?.date === yesterdayDot && parsed.coupons && parsed.coupons.length > 0) {
+        if (parsed && parsed.version === 3 && parsed.date === todayDot && parsed.yesterday?.date === yesterdayDot && parsed.coupons && parsed.coupons.length >= 5) {
           setData(parsed);
           setLoading(false);
         } else {
@@ -229,23 +235,35 @@ export default function SistemKuponlariPage() {
   const currentCoupons = activeTab === 'today' ? (data?.coupons || []) : (data?.yesterday?.coupons || []);
   const activeCoupon = currentCoupons[activeCouponIndex] || currentCoupons[0];
 
-  const getTierBadge = (odd: number) => {
-    if (odd >= 1.80 && odd <= 2.20) {
-      return {
-        label: '1.80 - 2.20 Denge',
-        bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-      };
+  const getTierBadge = (match: SystemMatch, coupon: SystemCoupon) => {
+    const odd = match.odd;
+    if (match.tierLabel) {
+      if (coupon.theme === 'cyan') {
+        if (odd <= 3.20) return { label: match.tierLabel, bg: 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25' };
+        if (odd <= 5.00) return { label: match.tierLabel, bg: 'bg-sky-500/10 text-sky-300 border-sky-500/25' };
+        return { label: match.tierLabel, bg: 'bg-teal-500/10 text-teal-300 border-teal-500/25' };
+      }
+      if (coupon.theme === 'rose') {
+        if (match.choice === '1/2' || match.choice === '2/1') return { label: match.tierLabel, bg: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/30' };
+        if (match.choice === '1/0' || match.choice === '2/0' || match.choice === '1/X' || match.choice === '2/X') return { label: match.tierLabel, bg: 'bg-pink-500/15 text-pink-300 border-pink-500/30' };
+        return { label: match.tierLabel, bg: 'bg-rose-500/10 text-rose-300 border-rose-500/25' };
+      }
+      if (coupon.theme === 'purple') {
+        return { label: match.tierLabel, bg: 'bg-purple-500/10 text-purple-300 border-purple-500/25' };
+      }
+      if (coupon.theme === 'amber') {
+        if (odd <= 2.00) return { label: match.tierLabel, bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' };
+        if (odd <= 3.00) return { label: match.tierLabel, bg: 'bg-sky-500/10 text-sky-400 border-sky-500/20' };
+        return { label: match.tierLabel, bg: 'bg-amber-500/10 text-amber-400 border-amber-500/20' };
+      }
+      if (odd <= 2.20) return { label: match.tierLabel, bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' };
+      if (odd <= 3.00) return { label: match.tierLabel, bg: 'bg-sky-500/10 text-sky-400 border-sky-500/20' };
+      return { label: match.tierLabel, bg: 'bg-teal-500/10 text-teal-300 border-teal-500/25' };
     }
-    if (odd >= 2.40 && odd <= 3.00) {
-      return {
-        label: '2.40 - 3.00 Değer',
-        bg: 'bg-sky-500/10 text-sky-400 border-sky-500/20'
-      };
-    }
-    return {
-      label: '3.10 - 6.00 Sürpriz',
-      bg: 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-    };
+
+    if (odd <= 2.20) return { label: `${odd.toFixed(2)} Denge`, bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' };
+    if (odd <= 3.10) return { label: `${odd.toFixed(2)} Değer`, bg: 'bg-sky-500/10 text-sky-400 border-sky-500/20' };
+    return { label: `${odd.toFixed(2)} Yüksek`, bg: 'bg-amber-500/10 text-amber-400 border-amber-500/20' };
   };
 
   return (
@@ -267,9 +285,8 @@ export default function SistemKuponlariPage() {
                 Günün <span className="text-transparent bg-clip-text bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500">Sistem Kuponları</span>
               </h1>
               <p className="text-slate-400 text-sm sm:text-base max-w-2xl leading-relaxed">
-                Resmi <strong className="text-amber-400">Maç Sonucu (MS 1, X, 2)</strong>, <strong className="text-emerald-400">Gol & KG</strong>, <strong className="text-purple-400">Karma Hibrit</strong> ve <strong className="text-rose-400">İlk Yarı / Maç Sonu (İY/MS)</strong> oranlarından oluşan, 
-                her gün <strong className="text-slate-200">00:00 ile 23:59</strong> arasında %100 sabit kalan, 
-                başlayan maçlarda bozulmayan 9&apos;ar maçlık Sistem 4, 5, 6 kuponları.
+                Resmi <strong className="text-amber-400">Maç Sonucu (MS 1, X, 2)</strong>, <strong className="text-emerald-400">Gol &amp; KG</strong>, <strong className="text-purple-400">Karma Hibrit</strong>, <strong className="text-rose-400">İlk Yarı / Maç Sonu (İY/MS)</strong> ve <strong className="text-cyan-400">Kombo (MS + KG Var &amp; 2.5 Alt/Üst)</strong> oranlarından oluşan, 
+                her gün <strong className="text-slate-200">00:00 ile 23:59</strong> arasında %100 sabit kalan 9&apos;ar maçlık Sistem 4, 5, 6 kuponları.
               </p>
             </div>
 
@@ -289,7 +306,7 @@ export default function SistemKuponlariPage() {
               <div className="text-xs text-slate-400 flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-amber-400" /> Kupon Çeşitleri
               </div>
-              <div className="text-lg font-bold text-white mt-0.5">4 Kupon (MS, Gol, Hibrit, İY/MS)</div>
+              <div className="text-lg font-bold text-white mt-0.5">5 Kupon (MS, Gol, Hibrit, İY/MS, Kombo)</div>
             </div>
 
             <div className="bg-slate-900/60 rounded-2xl p-3.5 border border-slate-800/60">
@@ -396,20 +413,23 @@ export default function SistemKuponlariPage() {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
               {currentCoupons.map((coupon, idx) => {
                 const isActive = activeCoupon?.id === coupon.id;
                 const isEmerald = coupon.theme === 'emerald';
                 const isPurple = coupon.theme === 'purple';
                 const isRose = coupon.theme === 'rose';
+                const isCyan = coupon.theme === 'cyan';
 
                 return (
                   <button
                     key={coupon.id}
                     onClick={() => setActiveCouponIndex(idx)}
-                    className={`p-5 sm:p-6 rounded-3xl border text-left transition-all duration-300 relative overflow-hidden group cursor-pointer ${
+                    className={`p-5 rounded-3xl border text-left transition-all duration-300 relative overflow-hidden group cursor-pointer ${
                       isActive
-                        ? isRose
+                        ? isCyan
+                          ? 'bg-gradient-to-br from-cyan-950/60 via-[#081d26] to-slate-950 border-cyan-500 shadow-xl shadow-cyan-500/10 ring-2 ring-cyan-500/50'
+                          : isRose
                           ? 'bg-gradient-to-br from-rose-950/60 via-[#220a15] to-slate-950 border-rose-500 shadow-xl shadow-rose-500/10 ring-2 ring-rose-500/50'
                           : isPurple
                           ? 'bg-gradient-to-br from-purple-950/60 via-[#180a22] to-slate-950 border-purple-500 shadow-xl shadow-purple-500/10 ring-2 ring-purple-500/50'
@@ -422,86 +442,79 @@ export default function SistemKuponlariPage() {
                     {/* AKTİF KUPON PARILTISI */}
                     {isActive && (
                       <div className={`absolute top-0 right-0 w-32 h-32 rounded-full blur-2xl pointer-events-none ${
-                        isRose ? 'bg-rose-500/20' : isPurple ? 'bg-purple-500/20' : isEmerald ? 'bg-emerald-500/20' : 'bg-amber-500/20'
+                        isCyan ? 'bg-cyan-500/20' : isRose ? 'bg-rose-500/20' : isPurple ? 'bg-purple-500/20' : isEmerald ? 'bg-emerald-500/20' : 'bg-amber-500/20'
                       }`} />
                     )}
 
                     <div className="relative z-10 space-y-3">
                       {/* ÜST ROZETLER */}
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className={`px-2.5 py-1 rounded-xl text-xs font-black tracking-wider border ${
-                            isActive
-                              ? isRose
-                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-                                : isPurple
-                                ? 'bg-purple-500/20 border-purple-500/50 text-purple-300'
-                                : isEmerald
-                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                                : 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                              : 'bg-slate-800 border-slate-700 text-slate-400'
-                          }`}>
-                            {idx + 1}. SİSTEM KUPONU
-                          </span>
+                        <span className={`px-2.5 py-1 rounded-xl text-[11px] font-black tracking-wider border ${
+                          isActive
+                            ? isCyan
+                              ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
+                              : isRose
+                              ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                              : isPurple
+                              ? 'bg-purple-500/20 border-purple-500/50 text-purple-300'
+                              : isEmerald
+                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                              : 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-400'
+                        }`}>
+                          {idx + 1}. SİSTEM
+                        </span>
 
-                          <span className="px-2.5 py-1 rounded-xl text-xs font-bold bg-slate-800/90 text-slate-300 border border-slate-700/60">
-                            {coupon.badge}
-                          </span>
-                        </div>
-
-                        <span className="text-xs font-black px-3 py-1 rounded-xl bg-black/60 border border-slate-700 text-slate-200 font-mono">
+                        <span className="text-xs font-black px-2.5 py-1 rounded-xl bg-black/60 border border-slate-700 text-slate-200 font-mono">
                           {coupon.cost} TL
                         </span>
                       </div>
 
                       {/* BAŞLIK & AÇIKLAMA */}
                       <div>
-                        <h3 className={`text-lg sm:text-xl font-black tracking-tight transition ${
-                          isActive 
-                            ? (isRose ? 'text-rose-300' : isPurple ? 'text-purple-300' : isEmerald ? 'text-emerald-300' : 'text-amber-300')
+                        <h3 className={`text-base font-black tracking-tight transition ${
+                          isActive
+                            ? (isCyan ? 'text-cyan-300' : isRose ? 'text-rose-300' : isPurple ? 'text-purple-300' : isEmerald ? 'text-emerald-300' : 'text-amber-300')
                             : 'text-white group-hover:text-amber-200'
                         }`}>
                           {coupon.title}
                         </h3>
-                        <p className="text-xs text-slate-400 mt-1 line-clamp-1">
+                        <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
                           {coupon.description}
                         </p>
                       </div>
 
                       {/* ALT DETAY BİLGİSİ */}
-                      <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs">
-                        <div className="flex items-center gap-2 text-slate-400">
+                      <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
+                        <div className="flex items-center gap-1.5 text-slate-400">
                           <span className="font-semibold text-slate-300">{coupon.totalMatches} Maç</span>
                           <span>•</span>
-                          <span>{coupon.systemLabel}</span>
-                          <span>•</span>
-                          <span>{coupon.totalColumns} Kolon</span>
+                          <span>{coupon.minOdds.toFixed(2)}-{coupon.maxOdds.toFixed(2)}</span>
                         </div>
 
                         {activeTab === 'yesterday' ? (
                           <div className={`font-black flex items-center gap-1 ${
                             coupon.isWinner ? 'text-emerald-400' : 'text-slate-400'
                           }`}>
-                            {coupon.isWinner ? '✅ KAZANDI' : '❌ TUTMADI'} ({coupon.hitCount}/9)
+                            {coupon.isWinner ? '✅' : '❌'} {coupon.hitCount}/9
                           </div>
                         ) : (
-                          <div className={`font-black flex items-center gap-1 ${
-                            isRose ? 'text-rose-400' : isPurple ? 'text-purple-400' : isEmerald ? 'text-emerald-400' : 'text-amber-400'
+                          <div className={`font-black font-mono ${
+                            isCyan ? 'text-cyan-400' : isRose ? 'text-rose-400' : isPurple ? 'text-purple-400' : isEmerald ? 'text-emerald-400' : 'text-amber-400'
                           }`}>
-                            <span>Maks:</span>
-                            <span className="font-mono">{coupon.targetProfitBadge.split(' ')[0]} TL</span>
+                            {coupon.targetProfitBadge.split(' ')[0]} ₺
                           </div>
                         )}
                       </div>
 
                       {/* SEÇİLİ KUPON GÖSTERGESİ */}
-                      <div className="flex items-center justify-end pt-1">
+                      <div className="flex items-center justify-end pt-0.5">
                         {isActive ? (
                           <span className={`inline-flex items-center gap-1 text-[11px] font-black ${
-                            isRose ? 'text-rose-400' : isPurple ? 'text-purple-400' : isEmerald ? 'text-emerald-400' : 'text-amber-400'
+                            isCyan ? 'text-cyan-400' : isRose ? 'text-rose-400' : isPurple ? 'text-purple-400' : isEmerald ? 'text-emerald-400' : 'text-amber-400'
                           }`}>
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Kupon Seçili (Aşağıda Açıldı)</span>
+                            <span>Seçili</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 group-hover:text-slate-300 transition">
@@ -524,14 +537,20 @@ export default function SistemKuponlariPage() {
           const isEmerald = coupon.theme === 'emerald';
           const isPurple = coupon.theme === 'purple';
           const isRose = coupon.theme === 'rose';
-          const isHybrid = coupon.id.includes('3');
+          const isCyan = coupon.theme === 'cyan';
+          const isMsCoupon = coupon.id.includes('1') || coupon.theme === 'amber';
+          const isGoalCoupon = coupon.id.includes('2') || coupon.theme === 'emerald';
+          const isHybrid = coupon.id.includes('3') || coupon.theme === 'purple';
           const isIyMs = coupon.id.includes('4') || coupon.theme === 'rose';
+          const isCombo = coupon.id.includes('5') || coupon.theme === 'cyan';
 
           return (
             <div 
               key={coupon.id}
               className={`rounded-3xl bg-[#0c121e]/90 border shadow-2xl overflow-hidden transition-all duration-300 ${
-                isRose
+                isCyan
+                  ? 'border-cyan-500/40 shadow-cyan-500/5'
+                  : isRose
                   ? 'border-rose-500/40 shadow-rose-500/5'
                   : isPurple 
                   ? 'border-purple-500/40 shadow-purple-500/5' 
@@ -542,7 +561,9 @@ export default function SistemKuponlariPage() {
             >
               {/* KART BAŞLIĞI */}
               <div className={`p-6 sm:p-8 bg-gradient-to-r border-b border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-6 ${
-                isRose
+                isCyan
+                  ? 'from-slate-900 via-[#081d26] to-slate-900'
+                  : isRose
                   ? 'from-slate-900 via-[#210914] to-slate-900'
                   : isPurple 
                   ? 'from-slate-900 via-[#180a22] to-slate-900' 
@@ -553,7 +574,9 @@ export default function SistemKuponlariPage() {
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={`px-3 py-1 rounded-full text-xs font-bold tracking-wider ${
-                      isRose
+                      isCyan
+                        ? 'bg-cyan-500/15 border border-cyan-500/40 text-cyan-400'
+                        : isRose
                         ? 'bg-rose-500/15 border border-rose-500/40 text-rose-400'
                         : isPurple 
                         ? 'bg-purple-500/15 border border-purple-500/40 text-purple-400' 
@@ -596,7 +619,9 @@ export default function SistemKuponlariPage() {
 
                   {activeTab === 'today' && (
                     <div className={`px-4 py-3 rounded-2xl border text-center ${
-                      isRose
+                      isCyan
+                        ? 'bg-cyan-500/10 border-cyan-500/30'
+                        : isRose
                         ? 'bg-rose-500/10 border-rose-500/30'
                         : isPurple 
                         ? 'bg-purple-500/10 border-purple-500/30' 
@@ -605,12 +630,12 @@ export default function SistemKuponlariPage() {
                         : 'bg-amber-500/10 border-amber-500/30'
                     }`}>
                       <div className={`text-xs font-medium uppercase tracking-wider ${
-                        isRose ? 'text-rose-400/80' : isPurple ? 'text-purple-400/80' : isEmerald ? 'text-emerald-400/80' : 'text-amber-400/80'
+                        isCyan ? 'text-cyan-400/80' : isRose ? 'text-rose-400/80' : isPurple ? 'text-purple-400/80' : isEmerald ? 'text-emerald-400/80' : 'text-amber-400/80'
                       }`}>
                         Maksimum Kazanç Hedefi
                       </div>
                       <div className={`text-lg font-black ${
-                        isRose ? 'text-rose-300' : isPurple ? 'text-purple-300' : isEmerald ? 'text-emerald-300' : 'text-amber-300'
+                        isCyan ? 'text-cyan-300' : isRose ? 'text-rose-300' : isPurple ? 'text-purple-300' : isEmerald ? 'text-emerald-300' : 'text-amber-300'
                       }`}>
                         {coupon.targetProfitBadge}
                       </div>
@@ -640,7 +665,9 @@ export default function SistemKuponlariPage() {
                       onClick={() => handleSaveCoupon(coupon)}
                       disabled={savingId === coupon.id}
                       className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-black text-sm font-bold shadow-lg transition-all active:scale-95 disabled:opacity-50 ${
-                        isRose
+                        isCyan
+                          ? 'bg-gradient-to-r from-cyan-400 to-sky-400 hover:from-cyan-300 hover:to-sky-300 text-black shadow-cyan-500/20'
+                          : isRose
                           ? 'bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white shadow-rose-500/20'
                           : isPurple 
                           ? 'bg-gradient-to-r from-purple-500 to-indigo-400 hover:from-purple-400 hover:to-indigo-300 text-white shadow-purple-500/20' 
@@ -671,29 +698,55 @@ export default function SistemKuponlariPage() {
               </div>
 
               {/* ORAN KURAL DAĞILIMI GÖSTERGE ÇUBUĞU */}
-              {isIyMs ? (
+              {isCombo ? (
+                <div className="bg-slate-950/60 px-6 py-4 border-b border-slate-800/80 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-cyan-500/5 border border-cyan-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-cyan-400" />
+                    <div className="text-xs">
+                      <span className="font-bold text-cyan-400">2 Maç Denge:</span>{' '}
+                      <span className="text-slate-300 font-medium">2.20 - 3.20 (MS &amp; 2.5 Alt/Üst)</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-sky-500/5 border border-sky-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+                    <div className="text-xs">
+                      <span className="font-bold text-sky-400">3 Maç Değer:</span>{' '}
+                      <span className="text-slate-300 font-medium">3.25 - 5.00 (MS &amp; KG Var / 2.5)</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-teal-500/5 border border-teal-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-teal-400" />
+                    <div className="text-xs">
+                      <span className="font-bold text-teal-400">4 Maç Yüksek Getiri:</span>{' '}
+                      <span className="text-slate-300 font-medium">5.05 - 9.50 (MS &amp; KG Var / 2.5)</span>
+                    </div>
+                  </div>
+                </div>
+              ) : isIyMs ? (
                 <div className="bg-slate-950/60 px-6 py-4 border-b border-slate-800/80 grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-rose-500/5 border border-rose-500/20">
                     <div className="w-2.5 h-2.5 rounded-full bg-rose-400" />
                     <div className="text-xs">
-                      <span className="font-bold text-rose-400">2 Maç Denge:</span>{' '}
-                      <span className="text-slate-300 font-medium">2.00 - 2.80 İY/MS (1/1, 2/2)</span>
+                      <span className="font-bold text-rose-400">7 Maç Ana İY/MS:</span>{' '}
+                      <span className="text-slate-300 font-medium">1/1, 2/2, 0/1, 0/2, 0/0 (2.00+)</span>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-pink-500/5 border border-pink-500/20">
                     <div className="w-2.5 h-2.5 rounded-full bg-pink-400" />
                     <div className="text-xs">
-                      <span className="font-bold text-pink-400">3 Maç Değer:</span>{' '}
-                      <span className="text-slate-300 font-medium">2.85 - 5.00 İY/MS (X/1, X/2)</span>
+                      <span className="font-bold text-pink-400">1 Maç Beraberlik Dönüşü:</span>{' '}
+                      <span className="text-slate-300 font-medium">1/0 veya 2/0 (Resmi Oran)</span>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-fuchsia-500/5 border border-fuchsia-500/20">
                     <div className="w-2.5 h-2.5 rounded-full bg-fuchsia-400" />
                     <div className="text-xs">
-                      <span className="font-bold text-fuchsia-400">4 Maç Sürpriz:</span>{' '}
-                      <span className="text-slate-300 font-medium">5.10 - 16.00 İY/MS (X/1, 1/X, 2/X)</span>
+                      <span className="font-bold text-fuchsia-400">1 Maç Ters Çevirme:</span>{' '}
+                      <span className="text-slate-300 font-medium">1/2 veya 2/1 (Resmi Oran)</span>
                     </div>
                   </div>
                 </div>
@@ -703,7 +756,7 @@ export default function SistemKuponlariPage() {
                     <div className="w-2.5 h-2.5 rounded-full bg-purple-400" />
                     <div className="text-xs">
                       <span className="font-bold text-purple-400">Karma Model:</span>{' '}
-                      <span className="text-slate-300 font-medium">MS 1-X-2 & 2.5 / 3.5 Alt-Üst</span>
+                      <span className="text-slate-300 font-medium">MS 1-X-2 &amp; 2.5 / 3.5 Alt-Üst</span>
                     </div>
                   </div>
 
@@ -711,7 +764,7 @@ export default function SistemKuponlariPage() {
                     <div className="w-2.5 h-2.5 rounded-full bg-indigo-400" />
                     <div className="text-xs">
                       <span className="font-bold text-indigo-400">Oran Aralığı:</span>{' '}
-                      <span className="text-slate-300 font-medium">1.80 ile 3.50 Arası Tüm Seçimler</span>
+                      <span className="text-slate-300 font-medium">1.80 ile 6.00 Arası Tüm Seçimler</span>
                     </div>
                   </div>
 
@@ -723,13 +776,13 @@ export default function SistemKuponlariPage() {
                     </div>
                   </div>
                 </div>
-              ) : (
+              ) : isGoalCoupon ? (
                 <div className="bg-slate-950/60 px-6 py-4 border-b border-slate-800/80 grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-emerald-500/5 border border-emerald-500/20">
                     <div className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
                     <div className="text-xs">
                       <span className="font-bold text-emerald-400">2 Maç:</span>{' '}
-                      <span className="text-slate-300 font-medium">1.80 - 2.20 Arası Denge Oranı</span>
+                      <span className="text-slate-300 font-medium">1.80 - 2.20 (2.5/3.5/4.5 Üst, KG)</span>
                     </div>
                   </div>
 
@@ -737,17 +790,41 @@ export default function SistemKuponlariPage() {
                     <div className="w-2.5 h-2.5 rounded-full bg-sky-400" />
                     <div className="text-xs">
                       <span className="font-bold text-sky-400">2 Maç:</span>{' '}
-                      <span className="text-slate-300 font-medium">2.40 - 3.00 Arası Değer Oranı</span>
+                      <span className="text-slate-300 font-medium">2.40 - 3.00 (2.5/3.5/4.5 Üst, KG)</span>
                     </div>
                   </div>
 
-                  <div className={`flex items-center gap-3 px-3 py-2 rounded-xl ${
-                    isEmerald ? 'bg-teal-500/5 border border-teal-500/20' : 'bg-amber-500/5 border border-amber-500/20'
-                  }`}>
-                    <div className={`w-2.5 h-2.5 rounded-full ${isEmerald ? 'bg-teal-400' : 'bg-amber-400'}`} />
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-teal-500/5 border border-teal-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-teal-400" />
                     <div className="text-xs">
-                      <span className={`font-bold ${isEmerald ? 'text-teal-400' : 'text-amber-400'}`}>5 Maç:</span>{' '}
-                      <span className="text-slate-300 font-medium">3.10 - 6.00 Arası Sürpriz Oran</span>
+                      <span className="font-bold text-teal-400">5 Maç:</span>{' '}
+                      <span className="text-slate-300 font-medium">3.10 - 6.00 (3.5/4.5 Üst, KG)</span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-slate-950/60 px-6 py-4 border-b border-slate-800/80 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-emerald-500/5 border border-emerald-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+                    <div className="text-xs">
+                      <span className="font-bold text-emerald-400">2 Maç:</span>{' '}
+                      <span className="text-slate-300 font-medium">1.80 - 2.00 Arası Denge (MS)</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-sky-500/5 border border-sky-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+                    <div className="text-xs">
+                      <span className="font-bold text-sky-400">2 Maç:</span>{' '}
+                      <span className="text-slate-300 font-medium">2.01 - 3.00 Arası Değer (MS)</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-amber-500/5 border border-amber-500/20">
+                    <div className="w-2.5 h-2.5 rounded-full bg-amber-400" />
+                    <div className="text-xs">
+                      <span className="font-bold text-amber-400">5 Maç:</span>{' '}
+                      <span className="text-slate-300 font-medium">3.10 - 4.00 Arası Hedef (MS)</span>
                     </div>
                   </div>
                 </div>
@@ -756,16 +833,16 @@ export default function SistemKuponlariPage() {
               {/* 9 MAÇ LİSTESİ */}
               <div className="p-6 sm:p-8 space-y-3">
                 <div className="flex items-center justify-between text-xs font-bold text-slate-400 uppercase tracking-wider pb-2 border-b border-slate-800">
-                  <span>Maç / Lig & Saat</span>
+                  <span>Maç / Lig &amp; Saat</span>
                   <div className="flex items-center gap-8">
-                    <span>Tercih & Oran</span>
+                    <span>Tercih &amp; Oran</span>
                     <span>Durum / Skor</span>
                   </div>
                 </div>
 
                 <div className="divide-y divide-slate-800/60">
                   {coupon.matches.map((m, idx) => {
-                    const tier = getTierBadge(m.odd);
+                    const tier = getTierBadge(m, coupon);
                     return (
                       <div 
                         key={m.id || idx}
@@ -779,7 +856,9 @@ export default function SistemKuponlariPage() {
                           <div className="space-y-1">
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${
-                                isRose
+                                isCyan
+                                  ? 'bg-slate-800 text-cyan-400 border-slate-700'
+                                  : isRose
                                   ? 'bg-slate-800 text-rose-400 border-slate-700'
                                   : isPurple
                                   ? 'bg-slate-800 text-purple-400 border-slate-700'
@@ -805,6 +884,14 @@ export default function SistemKuponlariPage() {
                               <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${tier.bg}`}>
                                 {tier.label}
                               </span>
+                              {typeof m.dbSampleSize === 'number' && m.dbSampleSize >= 10 && typeof m.dbHitRate === 'number' && (
+                                <span
+                                  className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30"
+                                  title={`Benzer oranlı ${m.dbSampleSize} geçmiş maçta %${m.dbHitRate} gerçekleşti${m.dbValueScore ? ` (Değer: ${m.dbValueScore.toFixed(2)}x)` : ''}`}
+                                >
+                                  DB: %{m.dbHitRate} ({m.dbSampleSize} maç)
+                                </span>
+                              )}
                             </div>
 
                             <div className="text-sm sm:text-base font-bold text-white tracking-wide">
@@ -824,7 +911,9 @@ export default function SistemKuponlariPage() {
                         <div className="flex items-center justify-between sm:justify-end gap-4 pl-9 sm:pl-0">
                           <div className="flex items-center gap-2">
                             <span className={`px-3 py-1.5 rounded-xl border font-black text-sm tracking-wider shadow-sm ${
-                              isRose
+                              isCyan
+                                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                                : isRose
                                 ? 'bg-rose-500/20 border-rose-500/40 text-rose-300'
                                 : isPurple
                                 ? 'bg-purple-500/20 border-purple-500/40 text-purple-300'
@@ -880,7 +969,7 @@ export default function SistemKuponlariPage() {
               <div className="p-6 sm:p-8 bg-slate-950/80 border-t border-slate-800">
                 <div className="space-y-2 mb-6">
                   <div className={`inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider ${
-                    isPurple ? 'text-purple-400' : isEmerald ? 'text-emerald-400' : 'text-amber-400'
+                    isCyan ? 'text-cyan-400' : isRose ? 'text-rose-400' : isPurple ? 'text-purple-400' : isEmerald ? 'text-emerald-400' : 'text-amber-400'
                   }`}>
                     <Calculator className="w-4 h-4" />
                     <span>SİSTEM KAZANÇ VE İKRAMİYE TABLOSU</span>
