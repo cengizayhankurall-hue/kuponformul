@@ -137,7 +137,10 @@ export default function YuksekOranAnaliziPage() {
     else setLoading(true);
 
     try {
-      const res = await fetch(`/api/yuksek-oran-analizi?t=${Date.now()}`, { cache: 'no-store' });
+      const url = forceRefresh
+        ? `/api/yuksek-oran-analizi?refresh=true&t=${Date.now()}`
+        : `/api/yuksek-oran-analizi?t=${Date.now()}`;
+      const res = await fetch(url, { cache: 'no-store' });
       const json: ApiResponse = await res.json();
       if (json.success) {
         setData(json);
@@ -262,8 +265,8 @@ export default function YuksekOranAnaliziPage() {
       return filteredPastMatches.map(m => ({ ...m, isPastMatch: true }));
     }
     return [
-      ...filteredPastMatches.map(m => ({ ...m, isPastMatch: true })),
-      ...filteredUpcomingMatches.map(m => ({ ...m, isPastMatch: false }))
+      ...filteredUpcomingMatches.map(m => ({ ...m, isPastMatch: false })),
+      ...filteredPastMatches.map(m => ({ ...m, isPastMatch: true }))
     ];
   }, [viewMode, filteredUpcomingMatches, filteredPastMatches]);
 
@@ -717,7 +720,7 @@ export default function YuksekOranAnaliziPage() {
 
               return (
                 <div
-                  key={m.id}
+                  key={`${isPast ? 'past' : 'up'}-${m.id}`}
                   className={`p-5 rounded-3xl border transition-all hover:shadow-xl relative overflow-hidden ${
                     isPast
                       ? m.isComboHit || m.isExactScoreHit
@@ -836,7 +839,7 @@ export default function YuksekOranAnaliziPage() {
                             En Olası Kombine
                           </span>
                           <span className="text-xs font-black px-2 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                            Oran: {m.topCombo.estOdd}
+                            {m.topCombo.estOdd && m.topCombo.estOdd !== '-' ? `Oran: ${m.topCombo.estOdd}` : 'Resmi Oran: -'}
                           </span>
                         </div>
                         <div className="text-sm font-black mt-1">{m.topCombo.name}</div>
@@ -860,13 +863,17 @@ export default function YuksekOranAnaliziPage() {
                         {m.primaryScore && (
                           <div className="flex-1 p-1.5 rounded-xl bg-slate-900/70 border border-orange-500/30 text-center">
                             <div className="text-sm font-black text-white">{m.primaryScore.score}</div>
-                            <div className="text-[10px] font-bold text-orange-400">%{m.primaryScore.rate} ({m.primaryScore.estOdd})</div>
+                            <div className="text-[10px] font-bold text-orange-400">
+                              %{m.primaryScore.rate}{m.primaryScore.estOdd && m.primaryScore.estOdd !== '-' ? ` (${m.primaryScore.estOdd})` : ''}
+                            </div>
                           </div>
                         )}
                         {m.secondaryScore && (
                           <div className="flex-1 p-1.5 rounded-xl bg-slate-900/70 border border-slate-800 text-center">
                             <div className="text-sm font-black text-slate-200">{m.secondaryScore.score}</div>
-                            <div className="text-[10px] font-bold text-slate-400">%{m.secondaryScore.rate} ({m.secondaryScore.estOdd})</div>
+                            <div className="text-[10px] font-bold text-slate-400">
+                              %{m.secondaryScore.rate}{m.secondaryScore.estOdd && m.secondaryScore.estOdd !== '-' ? ` (${m.secondaryScore.estOdd})` : ''}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -908,7 +915,9 @@ export default function YuksekOranAnaliziPage() {
                           {(m.topScores || []).map((s: any, i: number) => (
                             <div key={i} className="p-2 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-center">
                               <div className="font-black text-sm">{s.score}</div>
-                              <div className="text-[10px] text-orange-400 font-bold">%{s.rate} ({s.estOdd})</div>
+                              <div className="text-[10px] text-orange-400 font-bold">
+                                %{s.rate}{s.estOdd && s.estOdd !== '-' ? ` (${s.estOdd})` : ''}
+                              </div>
                             </div>
                           ))}
                         </div>

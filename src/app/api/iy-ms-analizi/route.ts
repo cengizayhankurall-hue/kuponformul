@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { fetchMackolikMatches } from '../fetch-iddaa/route';
 import { supabase } from '@/lib/supabase';
+import { fetchMackolikPopupMarkets } from '@/lib/mackolik-oddspopup';
 import https from 'https';
 import fs from 'fs';
 import path from 'path';
@@ -13,12 +14,12 @@ const SCHEMA_VERSION = 2;
 const agent = new https.Agent({
   rejectUnauthorized: false,
   keepAlive: true,
-  maxSockets: 4
+  maxSockets: 2
 });
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-function httpGet(urlStr: string, retries = 2, timeoutMs = 6000): Promise<{ status: number; text: string }> {
+function httpGet(urlStr: string, retries = 2, timeoutMs = 6500): Promise<{ status: number; text: string }> {
   return new Promise((resolve) => {
     try {
       const u = new URL(urlStr);
@@ -39,7 +40,7 @@ function httpGet(urlStr: string, retries = 2, timeoutMs = 6000): Promise<{ statu
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
           if ((res.statusCode === 403 || res.statusCode === 429 || res.statusCode === 502 || res.statusCode === 503) && retries > 0) {
-            const backoff = (3 - retries) * 550;
+            const backoff = (3 - retries) * 750;
             setTimeout(() => httpGet(urlStr, retries - 1, timeoutMs).then(resolve), backoff);
           } else {
             resolve({ status: res.statusCode || 200, text: data });
@@ -219,111 +220,12 @@ function getLeaguePriority(leagueRaw?: string): number {
   return 200;
 }
 
-// 1) Resmi Nesine bülteninden (tek istek ~450ms, sıfır 403!) tüm açık İddaa İY/MS oranlarını (MTID: 5) çeker
-const NESINE_IY_MS_ORDER: Record<number, string> = {
-  1: '1/1',
-  2: '1/X',
-  3: '1/2',
-  4: 'X/1',
-  5: 'X/X',
-  6: 'X/2',
-  7: '2/1',
-  8: '2/X',
-  9: '2/2'
-};
-
-interface NesineIyMsCache {
-  timestamp: number;
-  byEventId: Map<string, Record<string, string>>;
-  byTeams: Map<string, Record<string, string>>;
-}
-let nesineIyMsCache: NesineIyMsCache | null = null;
-const NESINE_CACHE_TTL_MS = 5 * 60 * 1000;
-
-async function fetchNesineRealIyMsOddsMap(): Promise<{
-  byEventId: Map<string, Record<string, string>>;
-  byTeams: Map<string, Record<string, string>>;
-}> {
-  if (nesineIyMsCache && Date.now() - nesineIyMsCache.timestamp < NESINE_CACHE_TTL_MS) {
-    return { byEventId: nesineIyMsCache.byEventId, byTeams: nesineIyMsCache.byTeams };
-  }
-
-  const byEventId = new Map<string, Record<string, string>>();
-  const byTeams = new Map<string, Record<string, string>>();
-
-  try {
-    const res = await fetch('https://bulten.nesine.com/api/bulten/getprebultenfull', {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept': 'application/json'
-      },
-      signal: AbortSignal.timeout(9000),
-      cache: 'no-store'
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const events = json?.sg?.EA || [];
-      for (const ev of events) {
-        if (ev?.GT !== 1 || !Array.isArray(ev?.MA)) continue;
-        const iymsMarket = ev.MA.find((mk: any) => mk?.MTID === 5 && Array.isArray(mk?.OCA) && mk.OCA.length >= 7);
-        if (!iymsMarket) continue;
-
-        const opened: Record<string, string> = {};
-        for (const oc of iymsMarket.OCA) {
-          const key = NESINE_IY_MS_ORDER[Number(oc?.N)];
-          const val = parseOdd(oc?.O);
-          if (key && val) {
-            opened[key] = val.toFixed(2);
-          }
-        }
-        if (Object.keys(opened).length >= 7) {
-          if (ev.C) byEventId.set(String(ev.C), opened);
-          if (ev.HN && ev.AN) {
-            byTeams.set(`${cleanTeamName(ev.HN)}__${cleanTeamName(ev.AN)}`, opened);
-          }
-        }
-      }
-      if (byEventId.size > 0) {
-        nesineIyMsCache = { timestamp: Date.now(), byEventId, byTeams };
-      }
-    }
-  } catch (err) {
-    console.warn('[IY/MS] Nesine prebulten fetch warning:', err);
-  }
-
-  return { byEventId, byTeams };
-}
-
-function lookupNesineIyMs(
-  maps: { byEventId: Map<string, Record<string, string>>; byTeams: Map<string, Record<string, string>> },
-  eventId: string,
-  homeTeam: string,
-  awayTeam: string
-): Record<string, string> | null {
-  if (eventId && maps.byEventId.has(eventId)) return maps.byEventId.get(eventId)!;
-  const exactKey = `${cleanTeamName(homeTeam)}__${cleanTeamName(awayTeam)}`;
-  if (maps.byTeams.has(exactKey)) return maps.byTeams.get(exactKey)!;
-  for (const [k, v] of maps.byTeams.entries()) {
-    const [nh, na] = k.split('__');
-    if (matchTeams(nh, homeTeam) && matchTeams(na, awayTeam)) return v;
-  }
-  return null;
-}
-
-// 2) Yedek / geçmiş maçlar için Maçkolik resmi oddspopup üzerinden GERÇEK İddaa İY/MS oranlarını çeker — asla uydurma oran üretmez!
-const realIyMsOddsCache = new Map<string, Record<string, string>>();
-
+// %100 Maçkolik resmi oddspopup üzerinden GERÇEK İddaa İY/MS oranlarını (9 ihtimal) çeker — asla uydurma oran üretmez!
 async function fetchRealOfficialIyMsOdds(eventId: string): Promise<Record<string, string> | null> {
   if (!eventId || eventId === '0') return null;
-  if (realIyMsOddsCache.has(eventId)) return realIyMsOddsCache.get(eventId)!;
 
   try {
-    const url = `https://arsiv.mackolik.com/AjaxHandlers/IddaaHandler.aspx?command=oddspopup&e=${eventId}&s=futbol`;
-    const res = await httpGet(url, 2, 5000);
-    if (res.status !== 200 || !res.text || res.text.length < 150) return null;
-
-    const parsed = JSON.parse(res.text);
-    const markets = parsed?.data?.matches?.[0]?.bookies?.[0]?.markets || [];
+    const markets = await fetchMackolikPopupMarkets(eventId);
     if (!Array.isArray(markets)) return null;
 
     const mk = markets.find((m: any) => {
@@ -348,7 +250,6 @@ async function fetchRealOfficialIyMsOdds(eventId: string): Promise<Record<string
     }
 
     if (Object.keys(opened).length >= 7) {
-      realIyMsOddsCache.set(eventId, opened);
       return opened;
     }
   } catch {}
@@ -696,7 +597,7 @@ async function buildRealYesterdayIyMs(yesterdaySlash: string, yesterdayDot: stri
 
       const dbM = dbPastRows.find(p => matchTeams(p.home_team, orig.homeTeam) && matchTeams(p.away_team, orig.awayTeam));
       if (dbM && dbM.ms_score && dbM.iy_score) {
-        msScoreStr = String(dbM.ms_score).replace('-', ' - ');
+        msScoreStr = String(dbM.ms_score).replace(/\s*[-:]\s*/, ' - ');
         iyScoreStr = String(dbM.iy_score).replace(':', '-');
       } else {
         const mkM = mackolikFinished.find(p => matchTeams(p.homeTeam, orig.homeTeam) && matchTeams(p.awayTeam, orig.awayTeam));
@@ -789,11 +690,42 @@ export async function GET(request: Request) {
       });
     }
 
-    // 1. Bugünün ve önümüzdeki günlerin canlı Maçkolik bültenini + Resmi Nesine tek-istek İY/MS oranlarını paralel çek!
-    const [liveMatches, nesineMaps] = await Promise.all([
-      fetchMackolikMatches().catch(() => []),
-      fetchNesineRealIyMsOddsMap()
-    ]);
+    // Disk cache kontrolü (sunucu yeniden başlasa bile son 30 dk içindeyse Maçkolik'i yormadan anında döner)
+    const existingStore = readDailyStore();
+    const todayDisk = existingStore[dates.todayDot];
+    if (!forceRefresh && todayDisk?.version === SCHEMA_VERSION && Array.isArray(todayDisk.upcomingMatches) && todayDisk.upcomingMatches.length > 0 && (now - (todayDisk.timestamp || 0) < 30 * 60 * 1000)) {
+      const dateSet = new Set<string>();
+      const leagueSet = new Set<string>();
+      todayDisk.upcomingMatches.forEach((m: any) => {
+        if (m.date) dateSet.add(m.date);
+        if (m.league) leagueSet.add(m.league);
+      });
+      const sortedDates = Array.from(dateSet).sort((a, b) => {
+        const [d1, m1, y1] = a.split('.').map(Number);
+        const [d2, m2, y2] = b.split('.').map(Number);
+        return new Date(y1, m1 - 1, d1).getTime() - new Date(y2, m2 - 1, d2).getTime();
+      });
+      const payload = {
+        success: true,
+        version: SCHEMA_VERSION,
+        timestamp: todayDisk.timestamp,
+        availableDates: sortedDates,
+        availableLeagues: Array.from(leagueSet).sort(),
+        stats: {
+          totalAnalyzed: todayDisk.upcomingMatches.length,
+          highConfidenceCount: todayDisk.upcomingMatches.filter((m: any) => (m.topOutcome?.rate || 0) >= 45).length,
+          surpriseCount: todayDisk.upcomingMatches.filter((m: any) => !!m.surpriseOutcome).length
+        },
+        matches: todayDisk.upcomingMatches,
+        pastStats: todayDisk.pastStats,
+        pastMatches: todayDisk.pastMatches || []
+      };
+      memoryCache = { version: SCHEMA_VERSION, dateDot: dates.todayDot, timestamp: now, payload };
+      return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store, max-age=0' } });
+    }
+
+    // 1. %100 Maçkolik canlı bültenini çek
+    const liveMatches = await fetchMackolikMatches().catch(() => []);
 
     const normalizeDate = (d?: string) => (d || '').replace(/\//g, '.').trim();
     const todayStartTs = (() => {
@@ -864,60 +796,29 @@ export async function GET(request: Request) {
       return sortByQuality(a, b);
     });
 
-    // Önce Nesine tek-istek haritasında (anında 0ms, sıfır 403!) resmi İY/MS oranları hazır olan TÜM maçları ayır,
-    // kalanlardan en fazla 8 kaliteli Avrupa maçını Maçkolik oddspopup yedeklemesiyle kontrol et.
-    const nesineMatched: Array<{ candidate: any; openedOdds: Record<string, string> }> = [];
-    const fallbackCandidates: any[] = [];
+    // %100 Maçkolik: Önce kaliteli Avrupa/TR/ana ligleri (İY/MS açılma ihtimali yüksek olanlar) seç,
+    // yumuşak 2'li paket + 180ms bekleme ile sıfır 403 riskiyle gerçek Maçkolik oddspopup İY/MS oranlarını çek!
+    const qualityToday = todayCandidates.filter(c => getLeaguePriority(c.league) >= 0);
+    const qualityFuture = futureCandidates.filter(c => getLeaguePriority(c.league) >= 0);
 
-    for (const c of [...todayCandidates, ...futureCandidates]) {
-      const fromNesine = lookupNesineIyMs(nesineMaps, c.eventId, c.homeTeam, c.awayTeam);
-      if (fromNesine) {
-        nesineMatched.push({ candidate: c, openedOdds: fromNesine });
-      } else if (getLeaguePriority(c.league) >= 200) {
-        fallbackCandidates.push(c);
-      }
-    }
+    const targetUpcoming = [
+      ...(qualityToday.length >= 6 ? qualityToday : todayCandidates).slice(0, 14),
+      ...(qualityFuture.length >= 4 ? qualityFuture : futureCandidates).slice(0, 4)
+    ];
 
     const validUpcoming: MatchIyMsAnalysis[] = [];
 
-    // A) Nesine resmi İY/MS oranı hazır olan maçlar (sadece hızlı Supabase DB analizi — 8'li paralel!)
-    for (let i = 0; i < nesineMatched.length; i += 8) {
-      const chunk = nesineMatched.slice(i, i + 8);
-      const chunkRes = await Promise.all(
-        chunk.map(async ({ candidate: c, openedOdds }) => {
-          const analysis = await analyzeOddsPattern(c.odds, dates.todayYmd);
-          if (analysis.sampleSize < 1) return null;
-          return {
-            id: c.id,
-            code: c.code,
-            homeTeam: c.homeTeam,
-            awayTeam: c.awayTeam,
-            league: c.league,
-            date: c.date,
-            time: c.time,
-            score: c.score,
-            odds: c.odds,
-            openedOdds,
-            ...analysis
-          } as MatchIyMsAnalysis;
-        })
-      );
-      for (const r of chunkRes) {
-        if (r) validUpcoming.push(r);
-      }
-    }
-
-    // B) Nesine ön-bültende henüz görünmeyen ama Maçkolik'te açık olan en fazla 6 kaliteli sonraki gün maçı (yumuşak 2'li paket)
-    const limitedFallback = fallbackCandidates.slice(0, 6);
-    for (let i = 0; i < limitedFallback.length; i += 2) {
-      const chunk = limitedFallback.slice(i, i + 2);
+    for (let i = 0; i < targetUpcoming.length; i += 2) {
+      const chunk = targetUpcoming.slice(i, i + 2);
       const chunkRes = await Promise.all(
         chunk.map(async (c) => {
           const [openedOdds, analysis] = await Promise.all([
             fetchRealOfficialIyMsOdds(c.eventId),
             analyzeOddsPattern(c.odds, dates.todayYmd)
           ]);
+          // KESİN KURAL: Maçkolik'te gerçek resmi İY/MS oranları (en az 7/9) açılmamış maçı ASLA gösterme!
           if (!openedOdds || analysis.sampleSize < 1) return null;
+
           return {
             id: c.id,
             code: c.code,
@@ -936,7 +837,7 @@ export async function GET(request: Request) {
       for (const r of chunkRes) {
         if (r) validUpcoming.push(r);
       }
-      if (i + 2 < limitedFallback.length) await sleep(180);
+      if (i + 2 < targetUpcoming.length) await sleep(180);
     }
 
     // 2. Dünün gerçek ve dürüst sonuçları (cached in daily store for today)
@@ -960,7 +861,14 @@ export async function GET(request: Request) {
       pastStats = builtPast.pastStats;
     }
 
-    // Bugünün gerçek analizlerini diske kaydet (yarın dünün sonuçları için birebir kullanılacak!)
+    // Bugünün gerçek analizlerini diske kaydet (yarın dünün sonuçları için birebir kullanılacak; dolu pastMatches'i boşla ezme!)
+    const prevPast = store[dates.todayDot]?.pastMatches;
+    const prevPastStats = store[dates.todayDot]?.pastStats;
+    if (pastMatches.length === 0 && Array.isArray(prevPast) && prevPast.length > 0) {
+      pastMatches = prevPast;
+      pastStats = prevPastStats || pastStats;
+    }
+
     if (validUpcoming.length > 0 || pastMatches.length > 0) {
       writeDailyStore(dates.todayDot, {
         upcomingMatches: validUpcoming,
