@@ -439,7 +439,35 @@ function evaluatePick(
     .replace(/Ç/g, 'C')
     .replace(/OST/g, 'UST')
     .replace(/\uFFFD/g, 'U')
+    .replace(/\s+/g, ' ')
     .trim();
+
+  // 0. KOMBO TERCİHLER (ör: "MS 1 & KG VAR", "2.5 UST & KG VAR", "MS 1 & 2.5 UST", "MS 2 VE 2.5 ALT")
+  if (label.includes('&') || label.includes(' VE ')) {
+    const sep = label.includes('&') ? '&' : ' VE ';
+    const parts = label.split(sep).map(p => p.trim()).filter(Boolean);
+    if (parts.length === 2) {
+      const left = evaluatePick(parts[0], homeGoals, awayGoals, iyHomeGoals, iyAwayGoals);
+      const right = evaluatePick(parts[1], homeGoals, awayGoals, iyHomeGoals, iyAwayGoals);
+      if (!left.isEvaluated || !right.isEvaluated) {
+        return { isEvaluated: false, won: false };
+      }
+      return { isEvaluated: true, won: left.won && right.won };
+    }
+  }
+
+  // 0B. İLK YARI / MAÇ SONUCU (ör: "1/1", "1/0", "2/0", "0/1", "0/2", "0/0", "1/2", "2/1", "1/X", "X/1")
+  // Çifte şans ("CS 1-X", "1-2") ile karışmaması için yalnızca slash "/" formatı ve CS/CIFTE içermeyenler
+  const cleanedSlash = label.replace('(IY/MS)', '').replace('IY/MS', '').trim();
+  if (!label.includes('CIFTE') && !label.includes('CS') && /^[120X]\s*\/\s*[120X]$/.test(cleanedSlash)) {
+    if (iyHomeGoals === null || iyAwayGoals === null || isNaN(iyHomeGoals) || isNaN(iyAwayGoals)) {
+      return { isEvaluated: false, won: false };
+    }
+    const [expIy, expMs] = cleanedSlash.replace(/\s+/g, '').replace(/X/g, '0').split('/');
+    const actualIy = iyHomeGoals > iyAwayGoals ? '1' : iyHomeGoals < iyAwayGoals ? '2' : '0';
+    const actualMs = homeGoals > awayGoals ? '1' : homeGoals < awayGoals ? '2' : '0';
+    return { isEvaluated: true, won: expIy === actualIy && expMs === actualMs };
+  }
 
   const totalGoals = homeGoals + awayGoals;
 
@@ -725,11 +753,17 @@ export const dbService = {
     let pastMatches: any[] = [];
 
     if (targetDates.length > 0) {
-      const { data: dateMatches } = await supabase
-        .from('past_matches')
-        .select('home_team, away_team, ms_score, iy_score, match_date')
-        .in('match_date', targetDates);
-      if (dateMatches) pastMatches = dateMatches;
+      const dateResults = await Promise.all(
+        targetDates.map(async (d) => {
+          const { data: rows } = await supabase!
+            .from('past_matches')
+            .select('home_team, away_team, ms_score, iy_score, match_date')
+            .eq('match_date', d)
+            .limit(2000);
+          return rows || [];
+        })
+      );
+      pastMatches = dateResults.flat();
     }
 
     const updatePromises = allCoupons.map(async (coupon) => {
@@ -737,6 +771,8 @@ export const dbService = {
       let anyPending = false;
       let matchesChanged = false;
       let hasLost = false;
+      let wonCount = 0;
+      let pendingCount = 0;
       
       const updatedMatches = coupon.matches.map((m: any) => {
         const mDateIso = normalizeDateStr(m.date);
@@ -745,6 +781,7 @@ export const dbService = {
         // If match has NOT started yet, it MUST be pending!
         if (!hasStarted) {
           anyPending = true;
+          pendingCount++;
           if (m.result || m.msScore || m.iyScore) {
             delete m.result;
             delete m.msScore;
@@ -779,6 +816,7 @@ export const dbService = {
               m.iyScore = matchResult.iy_score;
               if (won) {
                 m.result = 'won';
+                wonCount++;
               } else {
                 m.result = 'lost';
                 allWon = false;
@@ -789,12 +827,15 @@ export const dbService = {
               }
             } else {
               anyPending = true;
+              pendingCount++;
             }
           } else {
             anyPending = true;
+            pendingCount++;
           }
         } else {
           anyPending = true;
+          pendingCount++;
           if (m.result || m.msScore || m.iyScore) {
             delete m.result;
             delete m.msScore;
@@ -810,8 +851,32 @@ export const dbService = {
 
         return m;
       });
-      
-      const newStatus = hasLost ? 'lost' : (anyPending ? 'pending' : (allWon ? 'won' : 'pending'));
+
+      // Sistem kuponu mu kontrol et (ör. Sistem 4, 5, 6 -> en az 4 maç tutarsa KAZANDI!)
+      const firstM = Array.isArray(updatedMatches) ? updatedMatches[0] : null;
+      const isSystemCoupon = Boolean(
+        coupon.is_system ||
+        firstM?.isSystem ||
+        firstM?.couponType === 'system' ||
+        firstM?.systemLabel ||
+        (Array.isArray(firstM?.systemSizes) && firstM.systemSizes.length > 0)
+      );
+
+      let newStatus: 'won' | 'lost' | 'pending';
+      if (isSystemCoupon) {
+        const minHits = Array.isArray(firstM?.systemSizes) && firstM.systemSizes.length > 0
+          ? Math.min(...firstM.systemSizes.map(Number).filter((n: number) => !isNaN(n) && n > 0))
+          : 4;
+        if (wonCount >= minHits) {
+          newStatus = 'won';
+        } else if (wonCount + pendingCount < minHits) {
+          newStatus = 'lost';
+        } else {
+          newStatus = 'pending';
+        }
+      } else {
+        newStatus = hasLost ? 'lost' : (anyPending ? 'pending' : (allWon ? 'won' : 'pending'));
+      }
       
       if (newStatus !== coupon.status || matchesChanged) {
         const { error: updateErr } = await supabase

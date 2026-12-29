@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { isMockMode, mockService, supabase, UserProfile, Subscription, DEFAULT_PACKAGES } from '@/lib/supabase';
-import { User, Award, Calendar, CreditCard, ArrowRight, ShieldCheck, ShieldAlert, UserX, Trash2, Ticket, Play, Calculator, Layers, CheckSquare, Square } from 'lucide-react';
+import { User, Award, Calendar, CreditCard, ArrowRight, ShieldCheck, ShieldAlert, UserX, Trash2, Ticket, Play, Calculator, Layers, CheckSquare, Square, ChevronDown, ChevronUp } from 'lucide-react';
 import Link from 'next/link';
 import { dbService } from '@/lib/supabase';
 import { SHOW_IDDAA } from '@/lib/siteConfig';
@@ -22,7 +22,25 @@ export default function DashboardPage() {
   // Toplu Seçim ve Silme Durumları
   const [selectedTotoIds, setSelectedTotoIds] = useState<Set<string>>(new Set());
   const [selectedIddaaIds, setSelectedIddaaIds] = useState<Set<string>>(new Set());
+  const [expandedIddaaIds, setExpandedIddaaIds] = useState<Set<string>>(new Set());
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+
+  const toggleExpandIddaa = (id: string) => {
+    setExpandedIddaaIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleExpandAllIddaa = () => {
+    if (expandedIddaaIds.size === iddaaCoupons.length && iddaaCoupons.length > 0) {
+      setExpandedIddaaIds(new Set());
+    } else {
+      setExpandedIddaaIds(new Set(iddaaCoupons.map(c => c.id)));
+    }
+  };
 
   useEffect(() => {
     async function loadDashboard() {
@@ -408,6 +426,26 @@ export default function DashboardPage() {
                   </button>
                 )}
 
+                {activeCouponTab === 'iddaa' && iddaaCoupons.length > 0 && (
+                  <button
+                    onClick={toggleExpandAllIddaa}
+                    className="px-3 py-1.5 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-300 hover:text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                    title={expandedIddaaIds.size === iddaaCoupons.length ? 'Tüm kuponları daralt' : 'Tüm kuponları genişlet'}
+                  >
+                    {expandedIddaaIds.size === iddaaCoupons.length ? (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5" />
+                        <span>Tümünü Kapat</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3.5 h-3.5" />
+                        <span>Tümünü Aç</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
                 <button
                   onClick={activeCouponTab === 'toto' ? handleDeleteAllToto : handleDeleteAllIddaa}
                   disabled={isBulkDeleting || (activeCouponTab === 'toto' ? coupons.length === 0 : iddaaCoupons.length === 0)}
@@ -493,7 +531,7 @@ export default function DashboardPage() {
 
           {activeCouponTab === 'iddaa' && (
             iddaaCoupons.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-2.5">
                 {iddaaCoupons.map(coupon => {
                   const firstM = Array.isArray(coupon.matches) ? coupon.matches[0] : null;
                   const isSystem = Boolean(coupon.is_system || firstM?.isSystem || firstM?.couponType === 'system' || firstM?.systemLabel);
@@ -502,148 +540,175 @@ export default function DashboardPage() {
                   const couponTitle = coupon.coupon_title || firstM?.couponTitle || (isSystem ? 'Günün Sistem Kuponu' : (isDaily ? (firstM?.couponTitle || 'Günün Kombinesi') : 'İddaa Kuponu'));
                   const couponBadge = coupon.badge || firstM?.badge;
                   const columnsCount = coupon.columns_count || firstM?.columnsCount;
+                  const matchCount = Array.isArray(coupon.matches) ? coupon.matches.length : 0;
                   const isSelected = selectedIddaaIds.has(coupon.id);
+                  const isExpanded = expandedIddaaIds.has(coupon.id);
 
                   return (
                     <div 
                       key={coupon.id} 
-                      className={`p-4 rounded-xl border relative overflow-hidden transition-all duration-200 ${
+                      className={`rounded-xl border relative overflow-hidden transition-all duration-200 ${
                         isSelected 
                           ? 'ring-2 ring-emerald-500' 
                           : ''
                       } ${
                         isSystem 
-                          ? 'bg-gradient-to-br from-amber-950/25 via-neutral-900/90 to-neutral-900 border-amber-500/40 shadow-lg shadow-amber-950/20' 
+                          ? 'bg-gradient-to-br from-amber-950/25 via-neutral-900/90 to-neutral-900 border-amber-500/40 shadow-md shadow-amber-950/20' 
                           : isDaily
                           ? 'bg-gradient-to-br from-emerald-950/20 via-neutral-900/90 to-neutral-900 border-emerald-500/30'
                           : 'bg-neutral-800/40 border-neutral-700'
                       }`}
                     >
-                      {/* Üst Bar: Seçim Checkbox + Sistem/Kupon Rozeti + Durum */}
-                      <div className="flex items-center justify-between gap-2 mb-3">
-                        <label className="flex items-center gap-2 cursor-pointer select-none">
+                      {/* Kompakt Başlık Satırı (Varsayılan Kapalı — Tıklayınca Genişler) */}
+                      <div
+                        onClick={() => toggleExpandIddaa(coupon.id)}
+                        className="p-3.5 sm:px-4 sm:py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer hover:bg-white/[0.02] transition select-none"
+                      >
+                        <div className="flex items-start sm:items-center gap-3 min-w-0">
                           <input 
                             type="checkbox" 
                             checked={isSelected}
+                            onClick={(e) => e.stopPropagation()}
                             onChange={() => toggleSelectIddaa(coupon.id)}
-                            className="w-4 h-4 rounded border-neutral-700 text-emerald-500 focus:ring-emerald-500 bg-neutral-900 cursor-pointer"
+                            className="w-4 h-4 mt-1 sm:mt-0 rounded border-neutral-700 text-emerald-500 focus:ring-emerald-500 bg-neutral-900 cursor-pointer shrink-0"
                           />
-                          {isSystem ? (
-                            <span className="px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-gradient-to-r from-amber-500 to-orange-500 text-black flex items-center gap-1 shadow-sm shadow-amber-500/30">
-                              <Calculator className="w-3 h-3" strokeWidth={2.5} />
-                              SİSTEM: {systemLabel}
-                            </span>
-                          ) : isDaily ? (
-                            <span className="px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                              <Ticket className="w-3 h-3" />
-                              GÜNÜN KUPONU
-                            </span>
-                          ) : (
-                            <span className="text-xs text-neutral-400 font-semibold">
-                              İddaa Kuponu
-                            </span>
-                          )}
-                        </label>
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {isSystem ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-gradient-to-r from-amber-500 to-orange-500 text-black flex items-center gap-1">
+                                  <Calculator className="w-3 h-3" strokeWidth={2.5} />
+                                  SİSTEM: {systemLabel}
+                                </span>
+                              ) : isDaily ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+                                  <Ticket className="w-3 h-3" />
+                                  GÜNÜN KUPONU
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-neutral-800 text-neutral-300 border border-neutral-700">
+                                  İddaa Kuponu
+                                </span>
+                              )}
 
-                        <div className={`px-2.5 py-0.5 text-[10px] font-black uppercase rounded-lg shrink-0 ${
-                          coupon.status === 'won' ? 'bg-emerald-500 text-white' : 
-                          coupon.status === 'lost' ? 'bg-rose-500 text-white' : 'bg-slate-600 text-white'
-                        }`}>
-                          {coupon.status === 'won' ? 'KAZANDI' : coupon.status === 'lost' ? 'KAYBETTİ' : 'BEKLİYOR'}
-                        </div>
-                      </div>
+                              <h4 className={`font-black text-sm truncate ${
+                                isSystem ? 'text-amber-300' : isDaily ? 'text-emerald-400' : 'text-neutral-100'
+                              }`}>
+                                {couponTitle}
+                              </h4>
 
-                      {/* Kupon Başlığı ve Tarih */}
-                      <div className="mb-3">
-                        <h4 className={`font-black text-sm flex items-center gap-2 flex-wrap ${
-                          isSystem ? 'text-amber-300' : isDaily ? 'text-emerald-400' : 'text-neutral-200'
-                        }`}>
-                          <span>{couponTitle}</span>
-                          {couponBadge && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-neutral-800 text-neutral-300 border border-neutral-700">
-                              {couponBadge}
-                            </span>
-                          )}
-                        </h4>
-                        <span className="text-[11px] text-neutral-400 flex items-center gap-1 mt-0.5">
-                          <Calendar className="w-3 h-3" />
-                          {formatDate(coupon.created_at)}
-                        </span>
-                      </div>
-
-                      {/* Maçlar Listesi */}
-                      <div className="space-y-2 mb-4">
-                        {(coupon.matches || []).map((m: any, idx: number) => (
-                          <div key={idx} className="p-2.5 bg-neutral-900 rounded-lg border border-neutral-800 flex justify-between items-center text-xs gap-2">
-                            <div>
-                              <div className="text-neutral-400 text-[10px] flex items-center gap-1.5 flex-wrap">
-                                <span>{m.date} {m.time}</span>
-                                {m.league && <span className="text-neutral-500">[{m.league}]</span>}
-                                {m.msScore && (
-                                  <span className="bg-neutral-800 text-sky-400 px-1.5 py-0.5 rounded font-mono font-bold text-[10px]">
-                                    MS: {m.msScore} {m.iyScore ? `(İY: ${m.iyScore})` : ''}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="font-bold text-white mt-0.5">{m.homeTeam} - {m.awayTeam}</div>
+                              {couponBadge && (
+                                <span className="hidden md:inline-flex text-[10px] font-bold px-2 py-0.5 rounded bg-neutral-800 text-neutral-300 border border-neutral-700">
+                                  {couponBadge}
+                                </span>
+                              )}
                             </div>
-                            <div className="text-right flex flex-col items-end gap-1 flex-shrink-0">
-                              <div className="flex items-center gap-1">
-                                <span className="font-bold text-emerald-400">{m.pickLabel}</span>
-                                <span className="text-neutral-400 font-black">({typeof m.pickOdd === 'number' ? m.pickOdd.toFixed(2) : m.pickOdd})</span>
-                              </div>
-                              {m.result === 'won' && (
-                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                                  Kazandı ✓
-                                </span>
-                              )}
-                              {m.result === 'lost' && (
-                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">
-                                  Kaybetti ✗
-                                </span>
-                              )}
-                              {(!m.result || m.result === 'pending') && (
-                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                                  Bekliyor
-                                </span>
+
+                            <div className="flex items-center gap-3 flex-wrap text-[11px] text-neutral-400">
+                              <span className="flex items-center gap-1">
+                                <Calendar className="w-3 h-3" />
+                                {formatDate(coupon.created_at)}
+                              </span>
+                              <span>•</span>
+                              <span className="font-semibold text-neutral-300">{matchCount} Maç</span>
+                              <span>•</span>
+                              <span>Bedel: <strong className="text-white">{coupon.stake} TL</strong></span>
+                              <span>•</span>
+                              {isSystem ? (
+                                <span>{columnsCount ? `${columnsCount} Kolon` : systemLabel}</span>
+                              ) : (
+                                <span>Oran: <strong className="text-emerald-400">{coupon.total_odds}</strong></span>
                               )}
                             </div>
                           </div>
-                        ))}
-                      </div>
-
-                      {/* Kupon Alt Bilgisi */}
-                      <div className="flex justify-between items-center pt-3 border-t border-neutral-700/80">
-                        <div>
-                          <div className="text-xs text-neutral-400">
-                            Miktar / Bedel: <span className="text-white font-bold">{coupon.stake} TL</span>
-                          </div>
-                          {isSystem ? (
-                            <div className="text-xs text-neutral-400">
-                              Sistem: <span className="text-amber-400 font-bold">{systemLabel} {columnsCount ? `(${columnsCount} Kolon)` : ''}</span>
-                            </div>
-                          ) : (
-                            <div className="text-xs text-neutral-400">
-                              Toplam Oran: <span className="text-emerald-400 font-bold">{coupon.total_odds}</span>
-                            </div>
-                          )}
                         </div>
-                        <div className="text-right flex items-center justify-end gap-3">
-                          <div className="flex flex-col items-end">
-                            <div className="text-[10px] text-neutral-500">{isSystem ? 'Maksimum Hedef' : 'Olası Kazanç'}</div>
-                            <div className={`font-black text-lg ${isSystem ? 'text-amber-400' : 'text-emerald-400'}`}>
+
+                        {/* Sağ Taraf: Kazanç + Durum + Sil + Aç/Kapat Oku */}
+                        <div className="flex items-center justify-between sm:justify-end gap-3 pl-7 sm:pl-0 shrink-0">
+                          <div className="text-left sm:text-right">
+                            <div className="text-[10px] text-neutral-500 leading-none">{isSystem ? 'Maks. Hedef' : 'Olası Kazanç'}</div>
+                            <div className={`font-black text-base leading-tight ${isSystem ? 'text-amber-400' : 'text-emerald-400'}`}>
                               {coupon.potential_win} TL
                             </div>
                           </div>
+
+                          <div className={`px-2.5 py-1 text-[10px] font-black uppercase rounded-lg shrink-0 ${
+                            coupon.status === 'won' ? 'bg-emerald-500 text-white' : 
+                            coupon.status === 'lost' ? 'bg-rose-500 text-white' : 'bg-slate-600 text-white'
+                          }`}>
+                            {coupon.status === 'won' ? 'KAZANDI' : coupon.status === 'lost' ? 'KAYBETTİ' : 'BEKLİYOR'}
+                          </div>
+
                           <button 
-                            onClick={() => handleDeleteIddaaCoupon(coupon.id)} 
-                            className="p-1.5 text-neutral-500 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition" 
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteIddaaCoupon(coupon.id);
+                            }} 
+                            className="p-1.5 text-neutral-500 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition cursor-pointer" 
                             title="Kuponu Sil"
                           >
                             <Trash2 className="h-4 w-4" />
                           </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleExpandIddaa(coupon.id);
+                            }}
+                            className={`p-1.5 rounded-lg border transition cursor-pointer ${
+                              isExpanded
+                                ? 'bg-neutral-800 border-neutral-600 text-white'
+                                : 'bg-neutral-900/80 border-neutral-800 text-neutral-400 hover:text-white hover:border-neutral-700'
+                            }`}
+                            title={isExpanded ? 'Maçları Gizle' : 'Maçları Göster'}
+                          >
+                            <ChevronDown className={`w-4 h-4 transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''}`} />
+                          </button>
                         </div>
                       </div>
+
+                      {/* Açılır Maçlar Listesi (Sadece Genişletildiğinde Görünür) */}
+                      {isExpanded && (
+                        <div className="px-4 pb-4 pt-3 border-t border-neutral-800/80 bg-neutral-950/30 space-y-2">
+                          {(coupon.matches || []).map((m: any, idx: number) => (
+                            <div key={idx} className="p-2.5 bg-neutral-900 rounded-lg border border-neutral-800 flex justify-between items-center text-xs gap-2">
+                              <div>
+                                <div className="text-neutral-400 text-[10px] flex items-center gap-1.5 flex-wrap">
+                                  <span>{m.date} {m.time}</span>
+                                  {m.league && <span className="text-neutral-500">[{m.league}]</span>}
+                                  {m.msScore && (
+                                    <span className="bg-neutral-800 text-sky-400 px-1.5 py-0.5 rounded font-mono font-bold text-[10px]">
+                                      MS: {m.msScore} {m.iyScore ? `(İY: ${m.iyScore})` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-bold text-white mt-0.5">{m.homeTeam} - {m.awayTeam}</div>
+                              </div>
+                              <div className="text-right flex flex-col items-end gap-1 flex-shrink-0">
+                                <div className="flex items-center gap-1">
+                                  <span className="font-bold text-emerald-400">{m.pickLabel}</span>
+                                  <span className="text-neutral-400 font-black">({typeof m.pickOdd === 'number' ? m.pickOdd.toFixed(2) : m.pickOdd})</span>
+                                </div>
+                                {m.result === 'won' && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                                    Kazandı ✓
+                                  </span>
+                                )}
+                                {m.result === 'lost' && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">
+                                    Kaybetti ✗
+                                  </span>
+                                )}
+                                {(!m.result || m.result === 'pending') && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                                    Bekliyor
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
