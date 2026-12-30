@@ -7,8 +7,24 @@ export interface ScrapedMatch {
   homeTeam: string;
   awayTeam: string;
   dateTime: string;
+  isoDate?: string;
+  score?: string | null;
+  outcome?: string | null;
   probabilities: [number, number, number]; // [1, X, 2] oynanma oranları
   odds?: [string, string, string]; // [1, X, 2] gerçek iddaa oranları
+}
+
+export interface TotoBulletinStatus {
+  state: 'open' | 'playing' | 'awaiting_new';
+  isPlayable: boolean;
+  label: string;
+  message: string;
+  lastPlayDate: string | null;
+  lastPlayIso: string | null;
+  nextProgramDate: string | null;
+  roundId: number | null;
+  weekName: string;
+  finishedCount: number;
 }
 
 export async function GET(request: Request) {
@@ -159,7 +175,13 @@ export async function GET(request: Request) {
     let matches: ScrapedMatch[] = [];
     let success = false;
     let nesineMatches: any[] = [];
+    let nesineMeta: any = null;
+    let latestRoundId: number | null = null;
     let weekName = 'Spor Toto Bülteni';
+    let earliestMatchTs: number | null = null;
+    let latestMatchTs: number | null = null;
+    let finishedCount = 0;
+    let startedCount = 0;
 
     // Kendi sistemimizdeki Maçkolik İddaa bültenini çekerek oranları doğrudan oradan eşleştireceğiz
     let iddaaMatches: any[] = [];
@@ -169,7 +191,7 @@ export async function GET(request: Request) {
       console.warn('Failed to fetch Mackolik iddaa matches:', e);
     }
 
-    // 1. Oynanma oranları için Nesine resmi Spor Toto API'sinden canlı programı ve yüzdeleri çek
+    // 1. Oynanma oranları ve kapanış saati için Nesine resmi Spor Toto API'sinden canlı programı çek
     try {
       const nesineRes = await fetch('https://st.nesine.com/v2/Program', {
         headers: {
@@ -183,8 +205,11 @@ export async function GET(request: Request) {
 
       if (nesineRes.ok) {
         const nesineData = await nesineRes.json();
-        if (nesineData?.d?.matches && Array.isArray(nesineData.d.matches)) {
-          nesineMatches = nesineData.d.matches;
+        if (nesineData?.d) {
+          nesineMeta = nesineData.d;
+          if (Array.isArray(nesineData.d.matches)) {
+            nesineMatches = nesineData.d.matches;
+          }
         }
       }
     } catch (e) {
@@ -222,6 +247,7 @@ export async function GET(request: Request) {
             const latestRound = sortedRounds[0];
 
             if (latestRound && latestRound.id) {
+              latestRoundId = Number(latestRound.id);
               weekName = `${currentYear} ${latestRound.name}`;
               
               // İlgili haftanın 15 maçını çek
@@ -237,9 +263,40 @@ export async function GET(request: Request) {
                   matches = matchesList.slice(0, 15).map((m: any, idx: number) => {
                     const home = m.match?.homeTeam?.name || 'Ev Sahibi';
                     const away = m.match?.awayTeam?.name || 'Deplasman';
-                    const dateStr = m.match?.date && m.match.date !== '0001-01-01T00:00:00'
-                      ? new Date(m.match.date).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                    const rawDate = m.match?.date && m.match.date !== '0001-01-01T00:00:00' ? String(m.match.date) : null;
+                    const isoDate = rawDate ? (rawDate.includes('+') || rawDate.endsWith('Z') ? rawDate : `${rawDate}+03:00`) : undefined;
+                    if (isoDate) {
+                      const ts = new Date(isoDate).getTime();
+                      if (!isNaN(ts)) {
+                        if (earliestMatchTs === null || ts < earliestMatchTs) earliestMatchTs = ts;
+                        if (latestMatchTs === null || ts > latestMatchTs) latestMatchTs = ts;
+                      }
+                    }
+
+                    const dateStr = isoDate
+                      ? new Date(isoDate).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
                       : 'Tarih Belirtilmedi';
+
+                    let scoreStr: string | null = null;
+                    if (
+                      m.match?.score &&
+                      m.match.score.homeCurrent !== null &&
+                      m.match.score.homeCurrent !== undefined &&
+                      m.match.score.awayCurrent !== null &&
+                      m.match.score.awayCurrent !== undefined
+                    ) {
+                      scoreStr = `${m.match.score.homeCurrent} - ${m.match.score.awayCurrent}`;
+                      startedCount++;
+                    }
+
+                    let outcome: string | null = null;
+                    if (m.match?.fullTimeWin === 1) outcome = '1';
+                    else if (m.match?.fullTimeWin === 2) outcome = '2';
+                    else if (m.match?.fullTimeWin === 0) outcome = 'X';
+                    if (outcome !== null) {
+                      finishedCount++;
+                      if (!scoreStr) startedCount++;
+                    }
 
                     // Nesine'den gelen gerçek canlı oynanma yüzdeleri ile eşleştir
                     let probs: [number, number, number] = [34, 33, 33];
@@ -280,6 +337,9 @@ export async function GET(request: Request) {
                       homeTeam: home,
                       awayTeam: away,
                       dateTime: dateStr,
+                      isoDate,
+                      score: scoreStr,
+                      outcome,
                       probabilities: probs,
                       odds: matchOdds
                     };
@@ -345,10 +405,100 @@ export async function GET(request: Request) {
       }));
     }
 
+    // Bültenin canlı durumunu (Açık / Oynanıyor / Yeni Bülten Henüz Yayınlanmadı) resmi saatlere göre hesapla
+    const nowTs = Date.now();
+    const cleanT = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const nesineMatchesSameRound =
+      nesineMatches.length > 0 &&
+      matches.length > 0 &&
+      (() => {
+        const nm0 = nesineMatches[0];
+        const m0 = matches[0];
+        const nh = cleanT(nm0?.homeTeam || '');
+        const mh = cleanT(m0?.homeTeam || '');
+        return Boolean(nh && mh && (nh.includes(mh) || mh.includes(nh)));
+      })();
+
+    let lastPlayTs: number | null = null;
+    let lastPlayDate: string | null = null;
+
+    if (nesineMatchesSameRound && nesineMeta?.programStartDate) {
+      const nTs = new Date(nesineMeta.programStartDate).getTime();
+      if (!isNaN(nTs)) {
+        lastPlayTs = nTs;
+        lastPlayDate = nesineMeta.programLastPlayDate || new Date(nTs).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+      }
+    }
+    if (lastPlayTs === null && earliestMatchTs !== null) {
+      lastPlayTs = earliestMatchTs - 5 * 60 * 1000;
+      lastPlayDate = new Date(lastPlayTs).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    const nextProgramDate = nesineMeta?.nextProgramDate ? String(nesineMeta.nextProgramDate) : null;
+    const allFinished = finishedCount >= 15 || (latestMatchTs !== null && nowTs > latestMatchTs + 3 * 60 * 60 * 1000);
+    const nesineClosed = nesineMeta && nesineMeta.status === false && (nesineMatchesSameRound || nesineMatches.length === 0);
+
+    let bulletinStatus: TotoBulletinStatus;
+    if (!success || matches.length < 15) {
+      bulletinStatus = {
+        state: 'awaiting_new',
+        isPlayable: false,
+        label: 'Yeni Bülten Henüz Yayınlanmadı',
+        message: 'Yeni haftanın Spor Toto bülteni henüz yayınlanmadı. Bülten açıklandığında kupon oluşturma otomatik olarak aktif olacaktır.',
+        lastPlayDate: null,
+        lastPlayIso: null,
+        nextProgramDate,
+        roundId: latestRoundId,
+        weekName,
+        finishedCount
+      };
+    } else if (allFinished || (nesineClosed && finishedCount >= 15)) {
+      bulletinStatus = {
+        state: 'awaiting_new',
+        isPlayable: false,
+        label: 'Yeni Bülten Henüz Yayınlanmadı',
+        message: `${weekName} tamamlandı. Yeni haftanın Spor Toto bülteni henüz yayınlanmadı.${nextProgramDate ? ` Tahmini açılış: ${nextProgramDate}` : ''}`,
+        lastPlayDate,
+        lastPlayIso: lastPlayTs ? new Date(lastPlayTs).toISOString() : null,
+        nextProgramDate,
+        roundId: latestRoundId,
+        weekName,
+        finishedCount
+      };
+    } else if (nesineClosed || (lastPlayTs !== null && nowTs >= lastPlayTs) || startedCount > 0) {
+      bulletinStatus = {
+        state: 'playing',
+        isPlayable: false,
+        label: 'Spor Toto Oynanıyor — Bülten Kapandı',
+        message: `${weekName} için oynama süresi doldu ve maçlar başladı. Yeni hafta bülteni yayınlanana kadar kupon oluşturma ve aktarım kapalıdır.`,
+        lastPlayDate,
+        lastPlayIso: lastPlayTs ? new Date(lastPlayTs).toISOString() : null,
+        nextProgramDate,
+        roundId: latestRoundId,
+        weekName,
+        finishedCount
+      };
+    } else {
+      bulletinStatus = {
+        state: 'open',
+        isPlayable: true,
+        label: 'Bülten Oynamaya Açık',
+        message: lastPlayDate ? `Son oynama zamanı: ${lastPlayDate}` : 'Güncel bülten oynamaya açıktır.',
+        lastPlayDate,
+        lastPlayIso: lastPlayTs ? new Date(lastPlayTs).toISOString() : null,
+        nextProgramDate,
+        roundId: latestRoundId,
+        weekName,
+        finishedCount
+      };
+    }
+
     return NextResponse.json({
       success: true,
       matches,
       week: weekName,
+      roundId: latestRoundId,
+      bulletinStatus,
       source: success ? 'Live API (Sportoto Gov)' : 'Backup static database'
     });
 

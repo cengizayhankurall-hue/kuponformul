@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { isMockMode, mockService, supabase, UserProfile, Subscription, DEFAULT_PACKAGES } from '@/lib/supabase';
-import { User, Award, Calendar, CreditCard, ArrowRight, ShieldCheck, ShieldAlert, UserX, Trash2, Ticket, Play, Calculator, Layers, CheckSquare, Square, ChevronDown, ChevronUp } from 'lucide-react';
+import { User, Award, Calendar, CreditCard, ArrowRight, ShieldCheck, ShieldAlert, UserX, Trash2, Ticket, Play, Calculator, Layers, CheckSquare, Square, ChevronDown, ChevronUp, Lock } from 'lucide-react';
 import Link from 'next/link';
 import { dbService } from '@/lib/supabase';
 import { SHOW_IDDAA } from '@/lib/siteConfig';
@@ -114,6 +114,100 @@ function computeIddaaRealizedPayout(coupon: any, isSystem: boolean, systemLabel:
   };
 }
 
+interface TotoBulletinInfo {
+  week: string;
+  roundId: number | null;
+  isPlayable: boolean;
+  state: 'open' | 'playing' | 'awaiting_new';
+  lastPlayDate: string | null;
+  matches: any[];
+}
+
+function normalizeRoundKey(s?: string | null): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/ı/g, 'i')
+    .replace(/ş/g, 's')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function getTotoCouponPlayState(coupon: any, bulletin: TotoBulletinInfo | null): {
+  canPlay: boolean;
+  reasonLabel: string;
+  tooltip: string;
+} {
+  if (!bulletin) {
+    return {
+      canPlay: false,
+      reasonLabel: 'Kontrol Ediliyor',
+      tooltip: 'Güncel Spor Toto bülteni kontrol ediliyor...'
+    };
+  }
+
+  const rawRound = String(coupon.round_id || '').trim();
+  const normCouponRound = normalizeRoundKey(rawRound);
+  const normCurrentWeek = normalizeRoundKey(bulletin.week);
+
+  let isSameAsCurrentRound = false;
+
+  if (!rawRound || normCouponRound === 'guncelhafta' || normCouponRound === 'aktif' || normCouponRound === 'guncelbulten') {
+    // Eski genel etiketle kaydedilmişse: matches_data varsa güncel bülten takımlarıyla kıyasla
+    const savedMatches = Array.isArray(coupon.matches_data) ? coupon.matches_data : [];
+    if (savedMatches.length > 0 && bulletin.matches.length > 0) {
+      const s0 = normalizeRoundKey(savedMatches[0]?.homeTeam);
+      const c0 = normalizeRoundKey(bulletin.matches[0]?.homeTeam);
+      isSameAsCurrentRound = Boolean(s0 && c0 && (s0.includes(c0) || c0.includes(s0)));
+    } else {
+      isSameAsCurrentRound = true;
+    }
+  } else if (bulletin.roundId && /^\d+$/.test(rawRound) && Number(rawRound) === bulletin.roundId) {
+    isSameAsCurrentRound = true;
+  } else if (normCurrentWeek && (normCouponRound === normCurrentWeek || normCurrentWeek.includes(normCouponRound) || normCouponRound.includes(normCurrentWeek))) {
+    isSameAsCurrentRound = true;
+  } else {
+    // "26. Oyun Programı" vs "26. Hafta" numara + sezon kıyaslaması
+    const couponNum = rawRound.match(/(\d+)\.\s*(?:oyun|hafta)/i)?.[1];
+    const currentNum = bulletin.week.match(/(\d+)\.\s*(?:oyun|hafta)/i)?.[1];
+    const couponYear = rawRound.match(/(\d{4}\/\d{4})/)?.[1];
+    const currentYear = bulletin.week.match(/(\d{4}\/\d{4})/)?.[1];
+    if (couponNum && currentNum && couponNum === currentNum && (!couponYear || !currentYear || couponYear === currentYear)) {
+      isSameAsCurrentRound = true;
+    }
+  }
+
+  if (!isSameAsCurrentRound) {
+    return {
+      canPlay: false,
+      reasonLabel: 'Süresi Doldu',
+      tooltip: 'Bu kupon geçmiş bir Spor Toto haftasına aittir'
+    };
+  }
+
+  if (!bulletin.isPlayable) {
+    return bulletin.state === 'playing'
+      ? {
+          canPlay: false,
+          reasonLabel: 'Toto Başladı',
+          tooltip: 'Bu haftanın Spor Toto maçları başladığı için tekrar oynanamaz'
+        }
+      : {
+          canPlay: false,
+          reasonLabel: 'Bülten Kapandı',
+          tooltip: 'Bu haftanın Spor Toto bülteni kapandı, yeni bülten bekleniyor'
+        };
+  }
+
+  return {
+    canPlay: true,
+    reasonLabel: 'Hemen Oyna',
+    tooltip: 'Seçimleri yükle ve Spor Toto sayfasına dön'
+  };
+}
+
 export default function DashboardPage() {
   const router = useRouter();
   
@@ -122,6 +216,7 @@ export default function DashboardPage() {
   const [txs, setTxs] = useState<any[]>([]);
   const [coupons, setCoupons] = useState<any[]>([]);
   const [iddaaCoupons, setIddaaCoupons] = useState<any[]>([]);
+  const [totoBulletin, setTotoBulletin] = useState<TotoBulletinInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeCouponTab, setActiveCouponTab] = useState<'toto' | 'iddaa'>('toto');
 
@@ -149,6 +244,27 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
+    async function loadTotoBulletinStatus() {
+      try {
+        const res = await fetch('/api/fetch-matches', { cache: 'no-store' });
+        const data = await res.json();
+        if (data?.success) {
+          const st = data.bulletinStatus;
+          setTotoBulletin({
+            week: data.week || st?.weekName || '',
+            roundId: data.roundId ?? st?.roundId ?? null,
+            isPlayable: st ? Boolean(st.isPlayable) : true,
+            state: st?.state || 'open',
+            lastPlayDate: st?.lastPlayDate || null,
+            matches: Array.isArray(data.matches) ? data.matches : []
+          });
+        }
+      } catch (err) {
+        console.warn('Toto bulletin status check error:', err);
+      }
+    }
+    loadTotoBulletinStatus();
+
     async function loadDashboard() {
       try {
         if (isMockMode) {
@@ -353,6 +469,8 @@ export default function DashboardPage() {
   };
 
   const handlePlayCoupon = (coupon: any) => {
+    const playState = getTotoCouponPlayState(coupon, totoBulletin);
+    if (!playState.canPlay) return;
     if (typeof window !== 'undefined') {
       const payload = JSON.stringify({
         selections: coupon.predictions,
@@ -606,14 +724,28 @@ export default function DashboardPage() {
                         <td className="py-3 text-center text-sky-400 font-bold">{coupon.columns_count} Kolon</td>
                         <td className="py-3 text-xs text-neutral-400">{formatDate(coupon.created_at)}</td>
                         <td className="py-3 text-right flex justify-end gap-2 items-center">
-                          <button 
-                            onClick={() => handlePlayCoupon(coupon)}
-                            className="px-3 py-1.5 flex items-center gap-1.5 bg-sky-500/10 text-sky-400 hover:bg-sky-500 hover:text-white rounded-lg transition text-xs font-bold"
-                            title="Seçimleri yükle ve Ana Sayfaya dön"
-                          >
-                            <Play className="h-3 w-3 fill-current" />
-                            Hemen Oyna
-                          </button>
+                          {(() => {
+                            const playState = getTotoCouponPlayState(coupon, totoBulletin);
+                            return (
+                              <button 
+                                onClick={() => handlePlayCoupon(coupon)}
+                                disabled={!playState.canPlay}
+                                className={`px-3 py-1.5 flex items-center gap-1.5 rounded-lg transition text-xs font-bold ${
+                                  playState.canPlay
+                                    ? 'bg-sky-500/10 text-sky-400 hover:bg-sky-500 hover:text-white cursor-pointer'
+                                    : 'bg-neutral-800/80 text-neutral-500 border border-neutral-700/60 cursor-not-allowed'
+                                }`}
+                                title={playState.tooltip}
+                              >
+                                {playState.canPlay ? (
+                                  <Play className="h-3 w-3 fill-current" />
+                                ) : (
+                                  <Lock className="h-3 w-3" />
+                                )}
+                                {playState.reasonLabel}
+                              </button>
+                            );
+                          })()}
                           <button 
                             onClick={() => handleDeleteCoupon(coupon.id)}
                             className="p-1.5 text-neutral-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition"

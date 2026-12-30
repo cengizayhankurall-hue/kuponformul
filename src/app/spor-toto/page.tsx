@@ -3,11 +3,11 @@
 import React, { useEffect, useState } from 'react';
 import { isMockMode, mockService, UserProfile, dbService, NewsAnnouncement } from '@/lib/supabase';
 import { MatchPrediction, FilterSettings, calculateOddsProbabilities, generateSmartIddaaSelections } from '@/lib/formulaHelper';
-import { ScrapedMatch } from '@/app/api/fetch-matches/route';
+import { ScrapedMatch, TotoBulletinStatus } from '@/app/api/fetch-matches/route';
 import { 
   Download, Play, RotateCcw, Award, Sparkles, AlertTriangle, 
   HelpCircle, ChevronDown, Check, TrendingUp, Sun, Moon, Save, Copy, ChevronLeft, ChevronRight,
-  Activity, RefreshCw, Lock, Shield, ExternalLink, X
+  Activity, RefreshCw, Lock, Shield, ExternalLink, X, Clock
 } from 'lucide-react';
 import Link from 'next/link';
 
@@ -137,7 +137,31 @@ export default function HomePage() {
   const [selectedRoundId, setSelectedRoundId] = useState<string>('');
   const [pastPayouts, setPastPayouts] = useState<any | null>(null);
   const [currentWeekName, setCurrentWeekName] = useState<string>('');
+  const [bulletinStatus, setBulletinStatus] = useState<TotoBulletinStatus | null>(null);
   const [activeTab, setActiveTab] = useState<'news' | 'create'>('news');
+
+  const isCurrentBulletinClosed = !selectedRoundId && bulletinStatus !== null && !bulletinStatus.isPlayable;
+  const isBulletinLocked = Boolean(selectedRoundId) || isCurrentBulletinClosed;
+
+  // Sayfa açıkken son oynama saati geçerse bülteni otomatik kilitle
+  useEffect(() => {
+    if (!bulletinStatus || bulletinStatus.state !== 'open' || !bulletinStatus.lastPlayIso) return;
+    const checkDeadline = () => {
+      const deadlineTs = new Date(bulletinStatus.lastPlayIso!).getTime();
+      if (!isNaN(deadlineTs) && Date.now() >= deadlineTs) {
+        setBulletinStatus(prev => prev && prev.state === 'open' ? {
+          ...prev,
+          state: 'playing',
+          isPlayable: false,
+          label: 'Spor Toto Oynanıyor — Bülten Kapandı',
+          message: `${prev.weekName} için oynama süresi doldu ve maçlar başladı. Yeni hafta bülteni yayınlanana kadar kupon oluşturma ve aktarım kapalıdır.`
+        } : prev);
+      }
+    };
+    checkDeadline();
+    const timer = setInterval(checkDeadline, 30000);
+    return () => clearInterval(timer);
+  }, [bulletinStatus?.state, bulletinStatus?.lastPlayIso]);
   const [theme, setTheme] = useState<'dark' | 'light'>('light');
   
   useEffect(() => {
@@ -209,6 +233,10 @@ export default function HomePage() {
   };
 
   const handleOpenNesineModal = () => {
+    if (isBulletinLocked) {
+      setError(bulletinStatus?.message || 'Bülten şu anda oynamaya kapalı olduğu için aktarım yapılamaz.');
+      return;
+    }
     if (!user?.is_admin && !saveSuccess) {
       setError(
         !user
@@ -224,6 +252,10 @@ export default function HomePage() {
   };
 
   const handleTransferToIddaa = () => {
+    if (isBulletinLocked) {
+      setError(bulletinStatus?.message || 'Bülten şu anda oynamaya kapalı olduğu için aktarım yapılamaz.');
+      return;
+    }
     if (!user?.is_admin && !saveSuccess) {
       setError(
         !user
@@ -564,8 +596,12 @@ export default function HomePage() {
         if (data.success && data.matches) {
           setMatches(data.matches);
           setCurrentWeekName(data.week || 'Güncel Bülten');
+          if (data.bulletinStatus) {
+            setBulletinStatus(data.bulletinStatus);
+          }
+          const isPlayableNow = data.bulletinStatus ? data.bulletinStatus.isPlayable : true;
           const savedData = sessionStorage.getItem('st_load_coupon') || localStorage.getItem('stt_draft_coupon');
-          if (savedData) {
+          if (savedData && isPlayableNow) {
             try {
               const parsed = JSON.parse(savedData);
               if (parsed.selections && parsed.selections.length > 0) {
@@ -599,6 +635,11 @@ export default function HomePage() {
               setSelections(prev => prev.some(col => col.length > 0) ? prev : Array(data.matches.length).fill([]).map(() => []));
             }
           } else {
+            if (savedData && !isPlayableNow) {
+              sessionStorage.removeItem('st_load_coupon');
+              localStorage.removeItem('stt_draft_coupon');
+              setError(data.bulletinStatus?.message || 'Bu haftanın Spor Toto bülteni kapandığı için kayıtlı kupon yüklenemedi.');
+            }
             // React Strict Mode'da ikinci kez çalışıp ekranı boşaltmaması için:
             // Sadece ekran boşsa sıfırla, doluysa (yani az önce yüklendiyse) dokunma.
             setSelections(prev => {
@@ -681,7 +722,7 @@ export default function HomePage() {
     fetchLeaderboard();
   }, [selectedRoundId, currentWeekName, matches]);
   const toggleSelection = (matchIdx: number, val: string) => {
-    if (selectedRoundId) return; // Geçmiş bültenlerde seçim değiştirilemez
+    if (isBulletinLocked) return; // Geçmiş veya kapalı bültenlerde seçim değiştirilemez
     const newSels = [...selections];
     const current = newSels[matchIdx] || [];
     if (current.includes(val)) {
@@ -726,6 +767,7 @@ export default function HomePage() {
         const data = await res.json();
         if (data.success && data.matches) {
           setMatches(data.matches);
+          if (data.bulletinStatus) setBulletinStatus(data.bulletinStatus);
           setSelections(Array(data.matches.length).fill([]).map(() => []));
         }
       } catch (err) {
@@ -920,7 +962,7 @@ export default function HomePage() {
 
   // En yüksek olasılıklı bankoları seç
   const handleSelectBankos = () => {
-    if (matches.length === 0) return;
+    if (isBulletinLocked || matches.length === 0) return;
     const defaultSelections = matches.map((m, idx) => {
       const probs = getActiveProbs(m, idx);
       const maxIdx = probs.indexOf(Math.max(...probs));
@@ -933,7 +975,7 @@ export default function HomePage() {
 
   // Nesine / Veritabanı oran analizine göre ağırlıklı rastgele kupon doldur
   const handleRandomFill = (mode: 1 | 2) => {
-    if (matches.length === 0) return;
+    if (isBulletinLocked || matches.length === 0) return;
     const newSels = matches.map((m, idx) => {
       const probs = getActiveProbs(m, idx);
       
@@ -1061,6 +1103,10 @@ export default function HomePage() {
 
   // Formül Hesapla API çağrısı
   const handleCalculate = async () => {
+    if (isBulletinLocked) {
+      setError(bulletinStatus?.message || 'Bülten şu anda oynamaya kapalıdır.');
+      return;
+    }
     setError(null);
     setSuccessMsg(null);
     setSaveSuccess(false); // Yeni formül uygulandığında kayıt butonunu tekrar aktif et
@@ -1170,6 +1216,10 @@ export default function HomePage() {
 
   // Kuponu Veritabanına / Profile Kaydet
   const handleSaveCoupon = async () => {
+    if (isBulletinLocked) {
+      setError(bulletinStatus?.message || 'Bülten kapalı olduğu için kupon kaydedilemez.');
+      return;
+    }
     if (!user) {
       setError('Kupon kaydetmek için lütfen önce giriş yapın.');
       return;
@@ -1297,7 +1347,7 @@ export default function HomePage() {
                  ))}
             </select>
           </div>
-          {activeTab === 'create' && !selectedRoundId && (
+          {activeTab === 'create' && !isBulletinLocked && (
             <>
               <button
                 onClick={() => setShowPasteModal(true)}
@@ -1322,6 +1372,73 @@ export default function HomePage() {
           )}
         </div>
       </div>
+
+      {/* Bülten Canlı Durum Bandı (Oynamaya Açık / Oynanıyor / Yeni Bülten Henüz Yayınlanmadı) */}
+      {!selectedRoundId && bulletinStatus && (
+        isCurrentBulletinClosed ? (
+          <div className={`mb-6 p-4 sm:p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg ${
+            bulletinStatus.state === 'playing'
+              ? (isDark ? 'bg-amber-500/10 border-amber-500/40 text-amber-200' : 'bg-amber-50 border-amber-300 text-amber-900')
+              : (isDark ? 'bg-slate-800/80 border-slate-600/60 text-slate-200' : 'bg-slate-100 border-slate-300 text-slate-800')
+          }`}>
+            <div className="flex items-start gap-3">
+              <div className={`p-2.5 rounded-xl shrink-0 ${
+                bulletinStatus.state === 'playing'
+                  ? 'bg-amber-500/20 text-amber-400'
+                  : 'bg-slate-500/20 text-slate-400'
+              }`}>
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-black text-sm sm:text-base">{bulletinStatus.label}</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                    bulletinStatus.state === 'playing'
+                      ? 'bg-amber-500 text-black'
+                      : 'bg-slate-600 text-white'
+                  }`}>
+                    {bulletinStatus.state === 'playing' ? 'OYNANIYOR' : 'BÜLTEN BEKLENİYOR'}
+                  </span>
+                </div>
+                <p className={`text-xs mt-1 leading-relaxed ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
+                  {bulletinStatus.message}
+                </p>
+              </div>
+            </div>
+            {(bulletinStatus.lastPlayDate || bulletinStatus.nextProgramDate) && (
+              <div className={`text-xs shrink-0 px-3 py-2 rounded-xl border ${
+                isDark ? 'bg-slate-950/50 border-slate-700/60 text-slate-300' : 'bg-white border-slate-200 text-slate-700'
+              }`}>
+                {bulletinStatus.nextProgramDate ? (
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <Clock className="h-3.5 w-3.5 text-sky-400" />
+                    <span>Yeni Bülten: {bulletinStatus.nextProgramDate}</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <Clock className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Kapanış: {bulletinStatus.lastPlayDate}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : bulletinStatus.lastPlayDate ? (
+          <div className={`mb-5 px-4 py-2.5 rounded-xl border flex items-center justify-between flex-wrap gap-2 text-xs ${
+            isDark ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}>
+            <div className="flex items-center gap-2 font-bold">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span>{bulletinStatus.label}</span>
+              <span className="opacity-70 font-normal">({currentWeekName})</span>
+            </div>
+            <div className="flex items-center gap-1.5 font-extrabold">
+              <Clock className="h-3.5 w-3.5" />
+              <span>Son Oynama: {bulletinStatus.lastPlayDate}</span>
+            </div>
+          </div>
+        ) : null
+      )}
 
       {/* Tab Switcher */}
       <div className="flex border-b border-slate-800/80 mb-8 max-w-md p-1 bg-slate-900/60 rounded-xl select-none mx-auto sm:mx-0">
@@ -1672,7 +1789,7 @@ export default function HomePage() {
             <div className="bg-[#1e293b]/50 backdrop-blur-md border border-slate-700/50 rounded-2xl overflow-hidden shadow-[0_8px_30px_rgba(0,0,0,0.5)] animate-fadeIn">
               
               {/* Table Utility Toolbar */}
-              {!loadingMatches && !selectedRoundId && (
+              {!loadingMatches && !isBulletinLocked && (
                 <div className="flex items-center justify-between border-b border-slate-700/40 bg-[#1e293b]/40 px-2 sm:px-4 py-2 sm:py-3 flex-wrap gap-1.5 sm:gap-2">
                   <span className="text-xs font-bold text-slate-400 tracking-wide hidden md:inline">Tahmin Yardımcısı</span>
                   <div className="flex gap-1 sm:gap-2 flex-wrap w-full md:w-auto justify-between md:justify-end items-center">
@@ -1757,16 +1874,16 @@ export default function HomePage() {
                                 {/* Home Team Button (1) */}
                                 <button
                                   onClick={() => toggleSelection(idx, '1')}
-                                  disabled={!!selectedRoundId}
+                                  disabled={isBulletinLocked}
                                   className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1 sm:py-1.5 px-1 sm:px-2 rounded-lg border text-xs font-bold transition duration-150 ${
-                                    selectedRoundId ? 'cursor-default' : 'cursor-pointer'
+                                    isBulletinLocked ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
                                   } ${
                                     sel.includes('1')
-                                      ? (selectedRoundId 
+                                      ? (isBulletinLocked 
                                           ? (isDark ? 'bg-slate-800 text-slate-200 border-slate-700' : 'bg-slate-200 text-slate-800 border-slate-300')
                                           : 'bg-gradient-to-r from-sky-400 to-blue-500 text-black border-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.25)]')
-                                      : (selectedRoundId
-                                          ? (isDark ? 'bg-slate-900/30 text-slate-600 border-slate-900/50' : 'bg-slate-50/50 text-slate-400 border-slate-100')
+                                      : (isBulletinLocked
+                                          ? (isDark ? 'bg-slate-900/30 text-slate-500 border-slate-900/50' : 'bg-slate-50/50 text-slate-400 border-slate-100')
                                           : (isDark ? 'bg-slate-900/65 text-slate-200 border-slate-700/45 hover:border-sky-500/50 hover:bg-slate-800' : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-sky-500/50 hover:bg-slate-100'))
                                   }`}
                                 >
@@ -1779,16 +1896,16 @@ export default function HomePage() {
                                 {/* Draw Button (X) */}
                                 <button
                                   onClick={() => toggleSelection(idx, 'X')}
-                                  disabled={!!selectedRoundId}
+                                  disabled={isBulletinLocked}
                                   className={`w-11 sm:w-20 shrink-0 flex flex-col items-center justify-center py-1 sm:py-1.5 px-0.5 sm:px-1 rounded-lg border text-xs font-black transition duration-150 ${
-                                    selectedRoundId ? 'cursor-default' : 'cursor-pointer'
+                                    isBulletinLocked ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
                                   } ${
                                     sel.includes('X')
-                                      ? (selectedRoundId 
+                                      ? (isBulletinLocked 
                                           ? (isDark ? 'bg-slate-800 text-slate-200 border-slate-700' : 'bg-slate-200 text-slate-800 border-slate-300')
                                           : 'bg-gradient-to-r from-sky-400 to-blue-500 text-black border-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.25)]')
-                                      : (selectedRoundId
-                                          ? (isDark ? 'bg-slate-900/30 text-slate-600 border-slate-900/50' : 'bg-slate-50/50 text-slate-400 border-slate-100')
+                                      : (isBulletinLocked
+                                          ? (isDark ? 'bg-slate-900/30 text-slate-500 border-slate-900/50' : 'bg-slate-50/50 text-slate-400 border-slate-100')
                                           : (isDark ? 'bg-slate-900/65 text-slate-200 border-slate-700/45 hover:border-sky-500/50 hover:bg-slate-800' : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-sky-500/50 hover:bg-slate-100'))
                                   }`}
                                 >
@@ -1801,16 +1918,16 @@ export default function HomePage() {
                                 {/* Away Team Button (2) */}
                                 <button
                                   onClick={() => toggleSelection(idx, '2')}
-                                  disabled={!!selectedRoundId}
+                                  disabled={isBulletinLocked}
                                   className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1 sm:py-1.5 px-1 sm:px-2 rounded-lg border text-xs font-bold transition duration-150 ${
-                                    selectedRoundId ? 'cursor-default' : 'cursor-pointer'
+                                    isBulletinLocked ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
                                   } ${
                                     sel.includes('2')
-                                      ? (selectedRoundId 
+                                      ? (isBulletinLocked 
                                           ? (isDark ? 'bg-slate-800 text-slate-200 border-slate-700' : 'bg-slate-200 text-slate-800 border-slate-300')
                                           : 'bg-gradient-to-r from-sky-400 to-blue-500 text-black border-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.25)]')
-                                      : (selectedRoundId
-                                          ? (isDark ? 'bg-slate-900/30 text-slate-600 border-slate-900/50' : 'bg-slate-50/50 text-slate-400 border-slate-100')
+                                      : (isBulletinLocked
+                                          ? (isDark ? 'bg-slate-900/30 text-slate-500 border-slate-900/50' : 'bg-slate-50/50 text-slate-400 border-slate-100')
                                           : (isDark ? 'bg-slate-900/65 text-slate-200 border-slate-700/45 hover:border-sky-500/50 hover:bg-slate-800' : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-sky-500/50 hover:bg-slate-100'))
                                   }`}
                                 >
@@ -2042,10 +2159,10 @@ export default function HomePage() {
 
                 <button
                   type="button"
-                  disabled={!hasIddaaOdds || loadingDbOdds}
+                  disabled={!hasIddaaOdds || loadingDbOdds || isBulletinLocked}
                   onClick={toggleIddaaOddsMode}
                   className={`relative inline-flex h-5 w-10 shrink-0 rounded-full border border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    !hasIddaaOdds || loadingDbOdds
+                    !hasIddaaOdds || loadingDbOdds || isBulletinLocked
                       ? 'cursor-not-allowed opacity-30 bg-slate-700'
                       : (useIddaaOddsMode ? 'cursor-pointer bg-amber-500' : (isDark ? 'cursor-pointer bg-slate-800' : 'cursor-pointer bg-slate-300'))
                   }`}
@@ -2473,11 +2590,17 @@ export default function HomePage() {
               <button
                 id="btn-calculate"
                 onClick={handleCalculate}
-                disabled={calculating || !!selectedRoundId}
+                disabled={calculating || isBulletinLocked}
                 className="w-full flex items-center justify-center space-x-2 py-3.5 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-black font-extrabold text-sm rounded-xl hover:shadow-lg hover:shadow-sky-500/10 transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
-                <Play className="h-4.5 w-4.5 fill-black" />
-                <span>{selectedRoundId ? 'Geçmiş Haftada Formül Uygulanamaz' : (calculating ? 'Hesaplanıyor...' : 'Formülü Uygula')}</span>
+                {isBulletinLocked ? <Lock className="h-4 w-4" /> : <Play className="h-4.5 w-4.5 fill-black" />}
+                <span>
+                  {selectedRoundId
+                    ? 'Geçmiş Haftada Formül Uygulanamaz'
+                    : isCurrentBulletinClosed
+                      ? (bulletinStatus?.state === 'playing' ? 'Spor Toto Oynanıyor — Bülten Kapalı' : 'Yeni Bülten Henüz Yayınlanmadı')
+                      : (calculating ? 'Hesaplanıyor...' : 'Formülü Uygula')}
+                </span>
               </button>
 
               <div className="flex gap-2 w-full">
@@ -2510,7 +2633,7 @@ export default function HomePage() {
 
               <button
                 onClick={handleSaveCoupon}
-                disabled={!results || results.columns.length === 0 || savingCoupon || saveSuccess}
+                disabled={isBulletinLocked || !results || results.columns.length === 0 || savingCoupon || saveSuccess}
                 className={`w-full flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                   saveSuccess 
                     ? (isDark ? 'bg-green-500/20 text-green-400 border-green-500/30' : 'bg-green-50 text-green-700 border-green-200')
@@ -2526,29 +2649,29 @@ export default function HomePage() {
               <div className="flex gap-2 w-full">
                 <button
                   onClick={handleOpenNesineModal}
-                  disabled={!results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
-                  title={!user?.is_admin && !saveSuccess ? "Nesine'ye aktarmak için önce kuponunuzu kaydedin" : "Nesine'ye Aktar"}
+                  disabled={isBulletinLocked || !results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
+                  title={isBulletinLocked ? (bulletinStatus?.label || 'Bülten kapalı') : (!user?.is_admin && !saveSuccess ? "Nesine'ye aktarmak için önce kuponunuzu kaydedin" : "Nesine'ye Aktar")}
                   className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                     isDark
                       ? 'border-yellow-500/50 bg-gradient-to-r from-yellow-500/10 to-orange-500/10 hover:from-yellow-500/20 hover:to-orange-500/20 text-yellow-400'
                       : 'border-yellow-300 bg-gradient-to-r from-yellow-50 to-orange-50 hover:from-yellow-100 hover:to-orange-100 text-orange-600'
                   }`}
                 >
-                  {!user?.is_admin && !saveSuccess ? <Lock className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                  {isBulletinLocked || (!user?.is_admin && !saveSuccess) ? <Lock className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                   <span>Nesine&apos;ye Aktar</span>
                 </button>
 
                 <button
                   onClick={handleTransferToIddaa}
-                  disabled={!results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
-                  title={!user?.is_admin && !saveSuccess ? "İddaa.com'a aktarmak için önce kuponunuzu kaydedin" : "İddaa.com'a Aktar (Chrome Eklentisi)"}
+                  disabled={isBulletinLocked || !results || results.columns.length === 0 || (!user?.is_admin && !saveSuccess)}
+                  title={isBulletinLocked ? (bulletinStatus?.label || 'Bülten kapalı') : (!user?.is_admin && !saveSuccess ? "İddaa.com'a aktarmak için önce kuponunuzu kaydedin" : "İddaa.com'a Aktar (Chrome Eklentisi)")}
                   className={`w-1/2 flex items-center justify-center space-x-1.5 py-3 font-bold text-xs rounded-xl border transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                     isDark
                       ? 'border-sky-500/50 bg-gradient-to-r from-sky-500/10 to-cyan-500/10 hover:from-sky-500/20 hover:to-cyan-500/20 text-sky-400'
                       : 'border-sky-300 bg-gradient-to-r from-sky-50 to-cyan-50 hover:from-sky-100 hover:to-cyan-100 text-sky-700'
                   }`}
                 >
-                  {!user?.is_admin && !saveSuccess ? <Lock className="h-4 w-4" /> : <ExternalLink className="h-4 w-4" />}
+                  {isBulletinLocked || (!user?.is_admin && !saveSuccess) ? <Lock className="h-4 w-4" /> : <ExternalLink className="h-4 w-4" />}
                   <span>İddaa.com&apos;a Aktar</span>
                 </button>
               </div>
