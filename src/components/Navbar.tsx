@@ -3,7 +3,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { isMockMode, mockService, UserProfile, Subscription, supabase, dbService } from '@/lib/supabase';
+import { isMockMode, mockService, UserProfile, Subscription, supabase, dbService, evaluateUserSubscription, EvaluatedSubscription } from '@/lib/supabase';
 import { SHOW_IDDAA } from '@/lib/siteConfig';
 import { 
   Award, 
@@ -29,6 +29,7 @@ export default function Navbar() {
   
   const [user, setUser] = useState<UserProfile | null>(null);
   const [sub, setSub] = useState<Subscription | null>(null);
+  const [subInfo, setSubInfo] = useState<EvaluatedSubscription | null>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [analysisOpen, setAnalysisOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -55,22 +56,22 @@ export default function Navbar() {
           verifiedUser = userData.user;
         }
 
-        let isAdmin = false;
-        if (dbService && dbService.checkIsAdmin) {
-          isAdmin = await dbService.checkIsAdmin(verifiedUser.id);
-        }
+        const prof = await dbService.getUserProfile(verifiedUser.id);
+        const evaluated = evaluateUserSubscription(prof || { id: verifiedUser.id, email: verifiedUser.email! });
         if (!mounted) return;
         setUser({
           id: verifiedUser.id,
           email: verifiedUser.email!,
-          full_name: verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
-          phone: verifiedUser.user_metadata?.phone || '',
-          is_admin: isAdmin
+          full_name: prof?.full_name || verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
+          phone: prof?.phone || verifiedUser.user_metadata?.phone || '',
+          is_admin: evaluated.isAdmin
         });
+        setSubInfo(evaluated);
         setSub(null);
       } else {
         setUser(null);
         setSub(null);
+        setSubInfo(null);
       }
     }
 
@@ -196,6 +197,15 @@ export default function Navbar() {
               Spor Toto Formül
             </Link>
 
+            <Link
+              href="/pricing"
+              className={`px-3 py-2 rounded-xl text-xs lg:text-sm font-semibold transition whitespace-nowrap ${
+                pathname === '/pricing' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-bold' : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
+              }`}
+            >
+              Paketler
+            </Link>
+
             {SHOW_IDDAA && (
               <>
                 <Link
@@ -301,10 +311,18 @@ export default function Navbar() {
                     <Award className="h-3.5 w-3.5 text-sky-400" />
                     <span>{sub.package_name}</span>
                   </span>
-                ) : (
-                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-neutral-800 text-neutral-400 whitespace-nowrap">
-                    Ücretsiz Üye
+                ) : subInfo?.isActive ? (
+                  <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 whitespace-nowrap">
+                    <Award className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>{subInfo.isAdmin ? 'Admin' : `${subInfo.planLabel} · ${subInfo.daysRemaining}g`}</span>
                   </span>
+                ) : (
+                  <Link
+                    href="/pricing"
+                    className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition whitespace-nowrap"
+                  >
+                    {subInfo?.isExpired ? 'Süresi Doldu · Yenile' : 'Pasif Üye · Aktif Et'}
+                  </Link>
                 )}
                 
                 <Link
@@ -387,6 +405,16 @@ export default function Navbar() {
               Spor Toto Formül
             </Link>
 
+            <Link
+              href="/pricing"
+              onClick={() => setIsOpen(false)}
+              className={`block px-3 py-2 rounded-xl text-sm font-semibold transition ${
+                pathname === '/pricing' ? 'bg-emerald-500/20 text-emerald-400 font-bold' : 'text-neutral-400 hover:bg-neutral-900 hover:text-white'
+              }`}
+            >
+              Paketler
+            </Link>
+
             {SHOW_IDDAA && (
               <>
                 <Link
@@ -458,10 +486,19 @@ export default function Navbar() {
                       <Award className="h-3 w-3 text-sky-400" />
                       <span>{sub.package_name}</span>
                     </span>
-                  ) : (
-                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-neutral-800 text-neutral-400">
-                      Ücretsiz Üye
+                  ) : subInfo?.isActive ? (
+                    <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                      <Award className="h-3 w-3 text-emerald-400" />
+                      <span>{subInfo.isAdmin ? 'Admin' : `${subInfo.planLabel} · ${subInfo.daysRemaining}g`}</span>
                     </span>
+                  ) : (
+                    <Link
+                      href="/pricing"
+                      onClick={() => setIsOpen(false)}
+                      className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                    >
+                      {subInfo?.isExpired ? 'Süresi Doldu' : 'Pasif Üye'}
+                    </Link>
                   )}
                 </div>
 

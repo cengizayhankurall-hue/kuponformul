@@ -19,6 +19,97 @@ export interface UserProfile {
   full_name: string;
   phone?: string;
   is_admin?: boolean;
+  subscription_plan?: string | null;
+  subscription_status?: 'active' | 'inactive' | string | null;
+  subscription_end_date?: string | null;
+}
+
+export interface PaymentSettings {
+  id?: number;
+  bank_name: string;
+  account_holder: string;
+  iban: string;
+  whatsapp_number: string;
+  telegram_username: string;
+  payment_note: string;
+  weekly_price: number;
+  monthly_price: number;
+  yearly_price: number;
+  updated_at?: string;
+}
+
+export const DEFAULT_PAYMENT_SETTINGS: PaymentSettings = {
+  id: 1,
+  bank_name: 'Banka Adı (Admin Panelinden Giriniz)',
+  account_holder: 'Alıcı Ad Soyad (Admin Panelinden Giriniz)',
+  iban: 'TR00 0000 0000 0000 0000 0000 00',
+  whatsapp_number: '',
+  telegram_username: '',
+  payment_note: 'Havale/EFT açıklamasına kayıtlı e-posta adresinizi yazın. Ödeme sonrası dekontu WhatsApp veya Telegram üzerinden ilettiğinizde üyeliğiniz kısa sürede aktif edilir.',
+  weekly_price: 99,
+  monthly_price: 149,
+  yearly_price: 1199
+};
+
+export interface EvaluatedSubscription {
+  isActive: boolean;
+  isAdmin: boolean;
+  isExpired: boolean;
+  planKey: string | null;
+  planLabel: string;
+  endDate: string | null;
+  daysRemaining: number;
+}
+
+export function getPlanLabel(planKey?: string | null): string {
+  const k = String(planKey || '').toLowerCase();
+  if (k === 'haftalik' || k === 'weekly' || k === 'pkg-weekly') return 'Haftalık Paket';
+  if (k === 'aylik' || k === 'monthly' || k === 'pkg-monthly') return 'Aylık Paket';
+  if (k === 'yillik' || k === 'yearly' || k === 'pkg-yearly') return 'Yıllık Paket';
+  return planKey ? String(planKey) : 'Pasif Üyelik';
+}
+
+export function evaluateUserSubscription(profile?: Partial<UserProfile> | null): EvaluatedSubscription {
+  if (!profile) {
+    return {
+      isActive: false,
+      isAdmin: false,
+      isExpired: false,
+      planKey: null,
+      planLabel: 'Pasif Üyelik',
+      endDate: null,
+      daysRemaining: 0
+    };
+  }
+
+  if (profile.is_admin) {
+    return {
+      isActive: true,
+      isAdmin: true,
+      isExpired: false,
+      planKey: 'admin',
+      planLabel: 'Admin (Sınırsız)',
+      endDate: null,
+      daysRemaining: 9999
+    };
+  }
+
+  const endStr = profile.subscription_end_date || null;
+  const endTs = endStr ? new Date(endStr).getTime() : 0;
+  const nowTs = Date.now();
+  const isActive = profile.subscription_status === 'active' && endTs > nowTs;
+  const isExpired = Boolean(endStr && endTs <= nowTs);
+  const daysRemaining = isActive ? Math.max(1, Math.ceil((endTs - nowTs) / (1000 * 60 * 60 * 24))) : 0;
+
+  return {
+    isActive,
+    isAdmin: false,
+    isExpired,
+    planKey: profile.subscription_plan || null,
+    planLabel: isActive ? getPlanLabel(profile.subscription_plan) : (isExpired ? 'Süresi Doldu' : 'Pasif Üyelik'),
+    endDate: endStr,
+    daysRemaining
+  };
 }
 
 export interface NewsAnnouncement {
@@ -52,28 +143,28 @@ export interface Package {
   duration_days: number;
 }
 
-// Varsayılan Paketler (Mock ve Gerçek için Ortak Referans)
+// Varsayılan Paketler (Haftalık 99 TL, Aylık 149 TL, Yıllık 1199 TL)
 export const DEFAULT_PACKAGES: Package[] = [
   {
-    id: 'pkg-weekly-gold',
-    name: 'Haftalık Gold',
-    description: '1 haftalık sınırsız formül hesaplama ve gelişmiş filtreler',
-    price_try: 150.00,
+    id: 'haftalik',
+    name: 'Haftalık Paket',
+    description: '7 gün boyunca sınırsız Spor Toto formülü, filtreler ve otomatik kupon aktarımı',
+    price_try: 99.00,
     duration_days: 7
   },
   {
-    id: 'pkg-monthly-platinum',
-    name: 'Aylık Platinum',
-    description: '1 aylık sınırsız formül hesaplama, canlı oran analizleri ve gelişmiş filtreler',
-    price_try: 450.00,
+    id: 'aylik',
+    name: 'Aylık Paket',
+    description: '30 gün boyunca sınırsız Spor Toto formülü, İddaa oran analizi ve tüm garantiler',
+    price_try: 149.00,
     duration_days: 30
   },
   {
-    id: 'pkg-season-vip',
-    name: 'Sezonluk VIP',
-    description: 'Tüm sezon boyunca sınırsız erişim ve özel kupon paylaşım grubu erişimi',
-    price_try: 1900.00,
-    duration_days: 300
+    id: 'yillik',
+    name: 'Yıllık Paket',
+    description: '365 gün kesintisiz VIP erişim — aylık fiyata göre en yüksek tasarruf',
+    price_try: 1199.00,
+    duration_days: 365
   }
 ];
 
@@ -970,6 +1061,109 @@ export const dbService = {
     } catch (e) {
       return false;
     }
+  },
+
+  getUserProfile: async (userId: string): Promise<UserProfile | null> => {
+    if (isMockMode || !supabase) return null;
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('id, email, full_name, phone, is_admin, subscription_plan, subscription_status, subscription_end_date')
+        .eq('id', userId)
+        .single();
+      if (error || !data) {
+        // Eski şemada subscription kolonları henüz eklenmediyse fallback
+        const fallback = await supabase
+          .from('profiles')
+          .select('id, email, full_name, phone, is_admin')
+          .eq('id', userId)
+          .single();
+        return (fallback.data as UserProfile) || null;
+      }
+      return data as UserProfile;
+    } catch {
+      return null;
+    }
+  },
+
+  activateUserSubscription: async (
+    userId: string,
+    planKey: 'haftalik' | 'aylik' | 'yillik',
+    days: number,
+    existingEndDate?: string | null
+  ) => {
+    if (isMockMode || !supabase) return { data: null, error: { message: 'Veritabanı bağlantısı yok.' } };
+    const now = Date.now();
+    const existingTs = existingEndDate ? new Date(existingEndDate).getTime() : 0;
+    const baseTs = existingTs > now ? existingTs : now;
+    const newEndDate = new Date(baseTs + days * 24 * 60 * 60 * 1000).toISOString();
+
+    return await supabase
+      .from('profiles')
+      .update({
+        subscription_plan: planKey,
+        subscription_status: 'active',
+        subscription_end_date: newEndDate
+      })
+      .eq('id', userId)
+      .select()
+      .single();
+  },
+
+  deactivateUserSubscription: async (userId: string) => {
+    if (isMockMode || !supabase) return { data: null, error: { message: 'Veritabanı bağlantısı yok.' } };
+    return await supabase
+      .from('profiles')
+      .update({
+        subscription_status: 'inactive',
+        subscription_end_date: null
+      })
+      .eq('id', userId)
+      .select()
+      .single();
+  },
+
+  getPaymentSettings: async (): Promise<PaymentSettings> => {
+    if (isMockMode || !supabase) return DEFAULT_PAYMENT_SETTINGS;
+    try {
+      const { data, error } = await supabase
+        .from('payment_settings')
+        .select('*')
+        .eq('id', 1)
+        .single();
+      if (error || !data) return DEFAULT_PAYMENT_SETTINGS;
+      return {
+        ...DEFAULT_PAYMENT_SETTINGS,
+        ...data,
+        weekly_price: Number(data.weekly_price) || 99,
+        monthly_price: Number(data.monthly_price) || 149,
+        yearly_price: Number(data.yearly_price) || 1199
+      };
+    } catch {
+      return DEFAULT_PAYMENT_SETTINGS;
+    }
+  },
+
+  savePaymentSettings: async (settings: Partial<PaymentSettings>) => {
+    if (isMockMode || !supabase) return { data: null, error: { message: 'Veritabanı bağlantısı yok.' } };
+    const payload = {
+      id: 1,
+      bank_name: settings.bank_name || '',
+      account_holder: settings.account_holder || '',
+      iban: settings.iban || '',
+      whatsapp_number: settings.whatsapp_number || '',
+      telegram_username: settings.telegram_username || '',
+      payment_note: settings.payment_note || '',
+      weekly_price: Number(settings.weekly_price) || 99,
+      monthly_price: Number(settings.monthly_price) || 149,
+      yearly_price: Number(settings.yearly_price) || 1199,
+      updated_at: new Date().toISOString()
+    };
+    return await supabase
+      .from('payment_settings')
+      .upsert(payload, { onConflict: 'id' })
+      .select()
+      .single();
   },
 
   getAllProfiles: async () => {

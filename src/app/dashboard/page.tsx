@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { isMockMode, mockService, supabase, UserProfile, Subscription, DEFAULT_PACKAGES } from '@/lib/supabase';
+import { isMockMode, mockService, supabase, UserProfile, Subscription, DEFAULT_PACKAGES, evaluateUserSubscription, EvaluatedSubscription } from '@/lib/supabase';
 import { User, Award, Calendar, CreditCard, ArrowRight, ShieldCheck, ShieldAlert, UserX, Trash2, Ticket, Play, Calculator, Layers, CheckSquare, Square, ChevronDown, ChevronUp, Lock } from 'lucide-react';
 import Link from 'next/link';
 import { dbService } from '@/lib/supabase';
@@ -213,6 +213,7 @@ export default function DashboardPage() {
   
   const [user, setUser] = useState<UserProfile | null>(null);
   const [sub, setSub] = useState<Subscription | null>(null);
+  const [subInfo, setSubInfo] = useState<EvaluatedSubscription | null>(null);
   const [txs, setTxs] = useState<any[]>([]);
   const [coupons, setCoupons] = useState<any[]>([]);
   const [iddaaCoupons, setIddaaCoupons] = useState<any[]>([]);
@@ -299,11 +300,19 @@ export default function DashboardPage() {
             return;
           }
 
+          const prof = await dbService.getUserProfile(verifiedUser.id);
+          const evaluated = evaluateUserSubscription(prof || { id: verifiedUser.id, email: verifiedUser.email! });
+          setSubInfo(evaluated);
+
           setUser({
             id: verifiedUser.id,
             email: verifiedUser.email!,
-            full_name: verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
-            phone: verifiedUser.user_metadata?.phone || ''
+            full_name: prof?.full_name || verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
+            phone: prof?.phone || verifiedUser.user_metadata?.phone || '',
+            is_admin: evaluated.isAdmin,
+            subscription_plan: prof?.subscription_plan,
+            subscription_status: prof?.subscription_status,
+            subscription_end_date: prof?.subscription_end_date
           });
           const userCoupons = await dbService.getSavedCoupons(verifiedUser.id);
           if (userCoupons.data) setCoupons(userCoupons.data);
@@ -578,13 +587,44 @@ export default function DashboardPage() {
                   <span className="text-neutral-500 text-xs block mb-1">Telefon</span>
                   <p className="text-white font-medium break-all">{user.phone || 'Belirtilmedi'}</p>
                 </div>
-                <div className="p-4 border border-green-500/30 rounded-xl bg-green-500/5 flex justify-between items-center">
-                  <div>
-                    <span className="text-neutral-500 text-xs block mb-1">Hesap Türü</span>
-                    <p className="text-green-400 font-bold flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4" /> 
-                      Sınırsız Üyelik (Ücretsiz)
-                    </p>
+                <div className={`p-4 border rounded-xl flex justify-between items-center gap-2 ${
+                  subInfo?.isActive
+                    ? 'border-green-500/30 bg-green-500/5'
+                    : 'border-amber-500/30 bg-amber-500/5'
+                }`}>
+                  <div className="min-w-0">
+                    <span className="text-neutral-500 text-xs block mb-1">Üyelik Durumu</span>
+                    {subInfo?.isAdmin ? (
+                      <p className="text-green-400 font-bold flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 shrink-0" />
+                        Admin (Sınırsız)
+                      </p>
+                    ) : subInfo?.isActive ? (
+                      <div>
+                        <p className="text-green-400 font-bold flex items-center gap-1.5">
+                          <ShieldCheck className="w-4 h-4 shrink-0" />
+                          {subInfo.planLabel} ({subInfo.daysRemaining}g kaldı)
+                        </p>
+                        {subInfo.endDate && (
+                          <span className="text-[10px] text-neutral-400 block mt-0.5">
+                            Bitiş: {new Date(subInfo.endDate).toLocaleDateString('tr-TR')}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div>
+                        <p className="text-amber-400 font-bold flex items-center gap-1.5">
+                          <Lock className="w-4 h-4 shrink-0" />
+                          {subInfo?.isExpired ? 'Süresi Doldu' : 'Pasif Üyelik'}
+                        </p>
+                        <Link
+                          href="/pricing"
+                          className="inline-block mt-1 text-[11px] font-extrabold text-emerald-400 hover:underline"
+                        >
+                          Paket Seç &amp; Aktif Et →
+                        </Link>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

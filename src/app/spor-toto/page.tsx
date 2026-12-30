@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { isMockMode, mockService, UserProfile, dbService, NewsAnnouncement } from '@/lib/supabase';
+import { isMockMode, mockService, UserProfile, dbService, NewsAnnouncement, evaluateUserSubscription, EvaluatedSubscription } from '@/lib/supabase';
 import { MatchPrediction, FilterSettings, calculateOddsProbabilities, generateSmartIddaaSelections } from '@/lib/formulaHelper';
 import { ScrapedMatch, TotoBulletinStatus } from '@/app/api/fetch-matches/route';
 import { 
@@ -131,6 +131,8 @@ export default function HomePage() {
   } | null>(null);
 
   const [isPremium, setIsPremium] = useState(false);
+  const [subInfo, setSubInfo] = useState<EvaluatedSubscription | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
 
   // Geçmiş bültenler ve ikramiyeler için
   const [rounds, setRounds] = useState<{ id: number; name: string }[]>([]);
@@ -469,22 +471,26 @@ export default function HomePage() {
             if (userErr) await supabase.auth.signOut().catch(() => {});
             setUser(null);
             setIsPremium(false);
+            setSubInfo(null);
           } else {
-            let isAdmin = false;
-            if (dbService && dbService.checkIsAdmin) {
-              isAdmin = await dbService.checkIsAdmin(verifiedUser.id);
-            }
+            const prof = await dbService.getUserProfile(verifiedUser.id);
+            const evaluated = evaluateUserSubscription(prof || { id: verifiedUser.id, email: verifiedUser.email! });
             setUser({
               id: verifiedUser.id,
               email: verifiedUser.email!,
-              full_name: verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
-              phone: verifiedUser.user_metadata?.phone || '',
-              is_admin: isAdmin
+              full_name: prof?.full_name || verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
+              phone: prof?.phone || verifiedUser.user_metadata?.phone || '',
+              is_admin: evaluated.isAdmin,
+              subscription_plan: prof?.subscription_plan,
+              subscription_status: prof?.subscription_status,
+              subscription_end_date: prof?.subscription_end_date
             });
-            setIsPremium(true); // Ücretsiz sınırsız erişim
+            setSubInfo(evaluated);
+            setIsPremium(evaluated.isActive);
           }
         }
       }
+      setAuthChecked(true);
     }
     loadUser();
   }, []);
@@ -1111,6 +1117,18 @@ export default function HomePage() {
       setError(bulletinStatus?.message || 'Bülten şu anda oynamaya kapalıdır.');
       return;
     }
+    if (!user) {
+      setError('PREMIUM_REQUIRED:Formül uygulamak için önce giriş yapmanız ve aktif bir üyelik paketine sahip olmanız gerekmektedir.');
+      return;
+    }
+    if (!user.is_admin && !isPremium) {
+      setError(
+        subInfo?.isExpired
+          ? 'PREMIUM_REQUIRED:Üyelik süreniz dolmuştur. Paketler sayfasından Havale/EFT ile yenileyebilirsiniz.'
+          : 'PREMIUM_REQUIRED:Formül uygulamak için aktif üyelik paketi gereklidir. Paketler sayfasından Havale/EFT ile üyeliğinizi aktif edebilirsiniz.'
+      );
+      return;
+    }
     setError(null);
     setSuccessMsg(null);
     setSaveSuccess(false); // Yeni formül uygulandığında kayıt butonunu tekrar aktif et
@@ -1142,11 +1160,20 @@ export default function HomePage() {
         favoriteLosses: favoriteActive ? filters.favoriteLosses : undefined
       };
 
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      };
+      if (!isMockMode) {
+        const { supabase } = await import('@/lib/supabase');
+        const { data: { session } } = supabase ? await supabase.auth.getSession() : { data: { session: null } };
+        if (session?.access_token) {
+          headers['Authorization'] = `Bearer ${session.access_token}`;
+        }
+      }
+
       const res = await fetch('/api/generate-formula', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers,
         body: JSON.stringify({
           predictions: matchPredictions,
           filters: compiledFilters,
@@ -1159,9 +1186,8 @@ export default function HomePage() {
       const data = await res.json();
 
       if (!res.ok) {
-        if (data.code === 'PREMIUM_REQUIRED') {
-          setError(data.message);
-          // Premium modalı tetiklenebilir
+        if (data.code === 'PREMIUM_REQUIRED' || data.code === 'AUTH_REQUIRED') {
+          setError(`PREMIUM_REQUIRED:${data.message || 'Aktif üyelik paketi gereklidir.'}`);
         } else {
           setError(data.error || 'Formül hesaplanırken beklenmedik bir hata oluştu.');
         }
@@ -2569,15 +2595,25 @@ export default function HomePage() {
               <div className="p-3 bg-red-900/10 border border-red-500/20 rounded-xl text-red-400 text-xs flex flex-col gap-2">
                 <div className="flex items-start gap-1.5">
                   <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
+                  <span>{error.replace(/^PREMIUM_REQUIRED:/, '')}</span>
                 </div>
-                {error.includes('Premium Paket') && (
-                  <Link
-                    href="/pricing"
-                    className="w-full text-center py-1.5 px-3 bg-red-500 text-black hover:bg-red-400 font-bold rounded-lg transition uppercase tracking-wider text-[10px]"
-                  >
-                    Paketleri İncele
-                  </Link>
+                {(error.startsWith('PREMIUM_REQUIRED:') || error.includes('Premium Paket') || error.includes('üyelik')) && (
+                  <div className="flex gap-2">
+                    {!user && (
+                      <Link
+                        href="/auth"
+                        className="flex-1 text-center py-1.5 px-3 bg-sky-500 text-black hover:bg-sky-400 font-bold rounded-lg transition uppercase tracking-wider text-[10px]"
+                      >
+                        Giriş Yap
+                      </Link>
+                    )}
+                    <Link
+                      href="/pricing"
+                      className="flex-1 text-center py-1.5 px-3 bg-emerald-500 text-black hover:bg-emerald-400 font-bold rounded-lg transition uppercase tracking-wider text-[10px]"
+                    >
+                      Paketleri İncele
+                    </Link>
+                  </div>
                 )}
               </div>
             )}
@@ -2589,21 +2625,66 @@ export default function HomePage() {
               </div>
             )}
 
+            {/* Aktif Üyelik Kilidi Bilgilendirme Kartı (Pasif/Süresi Dolmuş/Giriş Yapmamış Üyelere) */}
+            {authChecked && !isBulletinLocked && !(user?.is_admin || isPremium) && (
+              <div className={`p-3.5 rounded-xl border space-y-2.5 ${
+                isDark
+                  ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                  : 'bg-amber-50 border-amber-300 text-amber-900'
+              }`}>
+                <div className="flex items-start gap-2">
+                  <Lock className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-xs leading-relaxed">
+                    <div className="font-black">
+                      {!user
+                        ? 'Formül Özelliği Üyelere Özeldir'
+                        : subInfo?.isExpired
+                          ? 'Üyelik Süreniz Doldu'
+                          : 'Aktif Üyelik Paketi Gerekli'}
+                    </div>
+                    <p className="opacity-85 mt-0.5">
+                      {!user
+                        ? 'Formül uygulamak için giriş yapıp Haftalık (99 ₺), Aylık (149 ₺) veya Yıllık (1.199 ₺) paketlerden birini Havale/EFT ile aktif edebilirsiniz.'
+                        : 'Spor Toto formülünü çalıştırmak için Paketler sayfasından Havale/EFT ile ödeme yapıp dekont iletmeniz yeterlidir.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  {!user && (
+                    <Link
+                      href="/auth"
+                      className="flex-1 text-center py-2 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-black font-extrabold text-[11px] transition"
+                    >
+                      Giriş Yap / Kayıt Ol
+                    </Link>
+                  )}
+                  <Link
+                    href="/pricing"
+                    className="flex-1 text-center py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-[11px] transition"
+                  >
+                    Paketleri Gör &amp; Aktif Et
+                  </Link>
+                </div>
+              </div>
+            )}
+
             {/* 3. Action Buttons */}
             <div className="space-y-3 pt-2">
               <button
                 id="btn-calculate"
                 onClick={handleCalculate}
-                disabled={calculating || isBulletinLocked}
+                disabled={calculating || isBulletinLocked || (authChecked && !(user?.is_admin || isPremium))}
                 className="w-full flex items-center justify-center space-x-2 py-3.5 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-black font-extrabold text-sm rounded-xl hover:shadow-lg hover:shadow-sky-500/10 transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
-                {isBulletinLocked ? <Lock className="h-4 w-4" /> : <Play className="h-4.5 w-4.5 fill-black" />}
+                {isBulletinLocked || (authChecked && !(user?.is_admin || isPremium)) ? <Lock className="h-4 w-4" /> : <Play className="h-4.5 w-4.5 fill-black" />}
                 <span>
                   {selectedRoundId
                     ? 'Geçmiş Haftada Formül Uygulanamaz'
                     : isCurrentBulletinClosed
                       ? (bulletinStatus?.state === 'playing' ? 'Spor Toto Oynanıyor — Bülten Kapalı' : 'Yeni Bülten Henüz Yayınlanmadı')
-                      : (calculating ? 'Hesaplanıyor...' : 'Formülü Uygula')}
+                      : (authChecked && !(user?.is_admin || isPremium))
+                        ? (!user ? 'Formül İçin Giriş & Üyelik Gerekli' : 'Aktif Üyelik Paketi Gerekli')
+                        : (calculating ? 'Hesaplanıyor...' : 'Formülü Uygula')}
                 </span>
               </button>
 
