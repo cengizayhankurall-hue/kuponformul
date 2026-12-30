@@ -125,39 +125,47 @@ export default function GununKuponlariPage() {
   };
 
   // Fetch Coupons
-  const fetchCoupons = async () => {
+  const fetchCoupons = async (silent = false) => {
     try {
-      setLoading(true);
-      setError(null);
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
       const res = await fetch('/api/gunun-kuponlari', { cache: 'no-store' });
       if (!res.ok) throw new Error('Kupon verisi alınamadı');
       const json: ApiResponse = await res.json();
       setData(json);
 
-      // Default stakes
-      const initialStakes: Record<string, number> = {};
-      const initialExpanded: Record<string, boolean> = {};
-      json.coupons.forEach(c => {
-        initialStakes[c.id] = c.suggestedStake || 50;
-        initialExpanded[c.id] = true;
-      });
-      if (json.yesterday?.coupons) {
-        json.yesterday.coupons.forEach(c => {
+      if (!silent) {
+        // Default stakes
+        const initialStakes: Record<string, number> = {};
+        const initialExpanded: Record<string, boolean> = {};
+        json.coupons.forEach(c => {
           initialStakes[c.id] = c.suggestedStake || 50;
           initialExpanded[c.id] = true;
         });
+        if (json.yesterday?.coupons) {
+          json.yesterday.coupons.forEach(c => {
+            initialStakes[c.id] = c.suggestedStake || 50;
+            initialExpanded[c.id] = true;
+          });
+        }
+        setStakes(initialStakes);
+        setExpandedCoupons(initialExpanded);
       }
-      setStakes(initialStakes);
-      setExpandedCoupons(initialExpanded);
     } catch (err: any) {
-      setError(err.message || 'Bir hata oluştu');
+      if (!silent) setError(err.message || 'Bir hata oluştu');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchCoupons();
+    fetchCoupons(false);
+    const liveTimer = setInterval(() => {
+      fetchCoupons(true);
+    }, 60 * 1000);
+    return () => clearInterval(liveTimer);
   }, []);
 
   const toggleExpand = (id: string) => {
@@ -334,7 +342,7 @@ export default function GununKuponlariPage() {
               </button>
 
               <button
-                onClick={fetchCoupons}
+                onClick={() => fetchCoupons(false)}
                 disabled={loading}
                 className={`p-2 rounded-xl border transition ${
                   isDarkMode 
@@ -574,9 +582,28 @@ export default function GununKuponlariPage() {
                                   </span>
                                 )}
                               </div>
-                              <div className="text-[11px] text-neutral-400 font-semibold flex items-center gap-1 shrink-0">
-                                <Clock className="w-3 h-3" />
-                                {m.date} {m.time}
+                              <div className="flex items-center gap-2 shrink-0">
+                                {m.isLive ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-black text-emerald-400">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                    <span>{m.score || '0 - 0'}</span>
+                                    <span className="opacity-85">({m.liveMinute || m.liveStatus || 'CANLI'})</span>
+                                  </span>
+                                ) : m.isFinished && m.score ? (
+                                  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-black ${
+                                    m.won
+                                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                                      : 'bg-rose-500/15 border-rose-500/30 text-rose-400'
+                                  }`}>
+                                    <span>MS {m.score}</span>
+                                    <span>{m.won ? '✓' : '✗'}</span>
+                                  </span>
+                                ) : (
+                                  <div className="text-[11px] text-neutral-400 font-semibold flex items-center gap-1">
+                                    <Clock className="w-3 h-3" />
+                                    {m.date} {m.time}
+                                  </div>
+                                )}
                               </div>
                             </div>
 

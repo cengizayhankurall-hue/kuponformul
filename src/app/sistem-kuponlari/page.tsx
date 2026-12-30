@@ -48,6 +48,10 @@ interface SystemMatch {
   score?: string;
   iyScore?: string;
   won?: boolean;
+  isLive?: boolean;
+  isFinished?: boolean;
+  liveStatus?: string;
+  liveMinute?: string;
 }
 
 interface PayoutTier {
@@ -163,6 +167,12 @@ export default function SistemKuponlariPage() {
 
     // 2. Ardından API'den en güncel veriyi sessizce ve hızla çek
     fetchData(true);
+
+    // 3. Canlı maç skorlarını her 60 saniyede bir sessizce güncelle
+    const liveInterval = setInterval(() => {
+      fetchData(true);
+    }, 60 * 1000);
+    return () => clearInterval(liveInterval);
   }, []);
 
   const handleCopyCodes = (coupon: SystemCoupon) => {
@@ -929,8 +939,18 @@ export default function SistemKuponlariPage() {
                           </div>
 
                           {/* DURUM / SKOR */}
-                          <div className="min-w-[110px] text-right">
-                            {m.score ? (
+                          <div className="min-w-[115px] text-right">
+                            {m.isLive ? (
+                              <div className="space-y-0.5">
+                                <div className="text-sm font-bold font-mono text-white">
+                                  {m.score || '0 - 0'}
+                                </div>
+                                <div className="text-[11px] font-black text-emerald-400 flex items-center justify-end gap-1.5">
+                                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                                  <span>CANLI {m.liveMinute || m.liveStatus || ''}</span>
+                                </div>
+                              </div>
+                            ) : m.score && (m.isFinished === true || activeTab === 'yesterday') ? (
                               <div className="space-y-0.5">
                                 <div className="text-sm font-bold font-mono text-white">
                                   {m.score}
@@ -949,6 +969,16 @@ export default function SistemKuponlariPage() {
                                       <span>YATTI</span>
                                     </>
                                   )}
+                                </div>
+                              </div>
+                            ) : m.score ? (
+                              <div className="space-y-0.5">
+                                <div className="text-sm font-bold font-mono text-white">
+                                  {m.score}
+                                </div>
+                                <div className="text-[11px] font-bold text-amber-400 flex items-center justify-end gap-1">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                                  <span>OYNANIYOR</span>
                                 </div>
                               </div>
                             ) : (

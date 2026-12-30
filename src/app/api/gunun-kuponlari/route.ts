@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { fetchMackolikMatches } from '../fetch-iddaa/route';
+import { fetchTodayLiveAndFinishedScores, findLiveScoreForMatch } from '@/lib/live-match-scores';
 import { supabase } from '@/lib/supabase';
 import https from 'https';
 import fs from 'fs';
@@ -73,6 +74,10 @@ export interface DailyMatchItem {
   score?: string;
   iyScore?: string;
   won?: boolean;
+  isLive?: boolean;
+  isFinished?: boolean;
+  liveStatus?: string;
+  liveMinute?: string;
 }
 
 export interface DailyCoupon {
@@ -910,21 +915,27 @@ export async function GET(request: Request) {
       cachedDailyResponse.payload.coupons.every((c: any) => Array.isArray(c.matches) && c.matches.length >= 1);
 
     if (isCacheHealthy && now - cachedDailyResponse.timestamp < CACHE_TTL_MS) {
-      if (now - cachedDailyResponse.lastLiveScoreUpdate > LIVE_SCORE_REFRESH_INTERVAL) {
+      if (now - cachedDailyResponse.lastLiveScoreUpdate > 45 * 1000) {
         cachedDailyResponse.lastLiveScoreUpdate = now;
         try {
-          const liveMatches = await fetchMackolikMatches();
-          if (liveMatches && liveMatches.length > 0) {
-            const byKey = new Map<string, any>(liveMatches.map((m: any) => [getMatchKey(m), m]));
+          const todaySlash = dates.todayDot.replace(/\./g, '/');
+          const snapshots = await fetchTodayLiveAndFinishedScores(todaySlash);
+          if (snapshots && snapshots.length > 0) {
             for (const coupon of cachedDailyResponse.payload.coupons) {
               for (const match of coupon.matches) {
-                const live: any =
-                  (match.matchKey && byKey.get(match.matchKey)) ||
-                  liveMatches.find((lm: any) => matchTeams(lm.homeTeam, match.homeTeam) && matchTeams(lm.awayTeam, match.awayTeam));
-                if (live && live.score && live.score !== '-') {
-                  match.score = live.score;
-                  if (live.iyScore) match.iyScore = live.iyScore;
-                  match.won = evaluateScoreWon(match.choice, live.score, match.iyScore);
+                const snap = findLiveScoreForMatch(snapshots, match);
+                if (snap) {
+                  match.score = snap.score;
+                  if (snap.iyScore) match.iyScore = snap.iyScore;
+                  match.isLive = snap.isLive;
+                  match.isFinished = snap.isFinished;
+                  match.liveStatus = snap.liveStatus;
+                  match.liveMinute = snap.liveMinute;
+                  if (snap.isFinished) {
+                    match.won = evaluateScoreWon(match.choice, snap.score, snap.iyScore);
+                  } else {
+                    delete match.won;
+                  }
                 }
               }
             }
