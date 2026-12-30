@@ -1,9 +1,24 @@
 'use client';
 
 import React, { useState, useEffect, Suspense } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { isMockMode, mockService, supabase } from '@/lib/supabase';
-import { Mail, Lock, User, ShieldAlert, ShieldCheck, ArrowRight, Phone } from 'lucide-react';
+import { Mail, Lock, User, ShieldAlert, ShieldCheck, ArrowRight, Phone, Eye, EyeOff } from 'lucide-react';
+
+function translateAuthError(rawMessage?: string): string {
+  const msg = String(rawMessage || '').toLowerCase();
+  if (!msg) return 'Bir hata oluştu. Lütfen tekrar deneyin.';
+  if (msg.includes('invalid login credentials')) return 'E-posta adresi veya şifre hatalı.';
+  if (msg.includes('email not confirmed')) return 'E-posta adresiniz henüz onaylanmamış. Lütfen gelen kutunuzdaki onay bağlantısına tıklayın.';
+  if (msg.includes('user already registered') || msg.includes('already been registered')) return 'Bu e-posta adresiyle zaten kayıtlı bir hesap var. Giriş yapmayı deneyin.';
+  if (msg.includes('password should be at least') || msg.includes('weak password')) return 'Şifreniz en az 6 karakter olmalıdır.';
+  if (msg.includes('unable to validate email') || msg.includes('invalid email')) return 'Lütfen geçerli bir e-posta adresi girin.';
+  if (msg.includes('rate limit') || msg.includes('too many requests') || msg.includes('for security purposes')) return 'Çok fazla deneme yaptınız. Lütfen kısa bir süre bekleyip tekrar deneyin.';
+  if (msg.includes('signup is disabled')) return 'Yeni üye kaydı şu anda geçici olarak kapalıdır.';
+  if (msg.includes('network') || msg.includes('failed to fetch')) return 'Bağlantı hatası oluştu. İnternet bağlantınızı kontrol edip tekrar deneyin.';
+  return rawMessage || 'Bir hata oluştu. Lütfen tekrar deneyin.';
+}
 
 function AuthContent() {
   const router = useRouter();
@@ -13,64 +28,136 @@ function AuthContent() {
   const [activeTab, setActiveTab] = useState<'login' | 'register' | 'forgot_password'>(initialTab);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  // Zaten giriş yapmış kullanıcıyı doğrudan /dashboard'a yönlendir
   useEffect(() => {
-    // URL parametresi değiştikçe tabı güncelle
+    async function redirectIfLoggedIn() {
+      if (isMockMode) {
+        const { data: { session } } = await mockService.getSession();
+        if (session?.user) router.replace('/dashboard');
+        return;
+      }
+      if (!supabase) return;
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user) {
+        router.replace('/dashboard');
+      }
+    }
+    redirectIfLoggedIn();
+  }, [router]);
+
+  useEffect(() => {
+    // URL parametresi değiştikçe tabı ve olası OAuth hata mesajını güncelle
     const tab = searchParams.get('tab');
     if (tab === 'register') setActiveTab('register');
+    else if (tab === 'forgot') setActiveTab('forgot_password');
     else setActiveTab('login');
+
+    const urlErr = searchParams.get('error');
+    if (urlErr) {
+      setError(translateAuthError(urlErr));
+    }
   }, [searchParams]);
+
+  const switchTab = (next: 'login' | 'register' | 'forgot_password') => {
+    setActiveTab(next);
+    setError(null);
+    setSuccessMsg(null);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setSuccessMsg(null);
+
+    if (activeTab === 'register') {
+      const digitsOnly = phone.replace(/\D/g, '');
+      if (fullName.trim().length < 2) {
+        setError('Lütfen adınızı ve soyadınızı eksiksiz girin.');
+        return;
+      }
+      if (digitsOnly.length < 10) {
+        setError('Lütfen geçerli bir telefon numarası girin (örn: 05xxxxxxxxx).');
+        return;
+      }
+      if (password.length < 6) {
+        setError('Şifreniz en az 6 karakter olmalıdır.');
+        return;
+      }
+      if (!acceptedTerms) {
+        setError('Devam etmek için Kullanım Koşulları ve KVKK Aydınlatma Metni\'ni onaylamanız gerekmektedir.');
+        return;
+      }
+    }
+
     setLoading(true);
 
     try {
       if (isMockMode) {
-        // Mock Giriş/Kayıt Simülasyonu
-        const { data, error: mockErr } = await mockService.signIn(email, activeTab === 'register' ? fullName : undefined);
+        const { error: mockErr } = await mockService.signIn(email, activeTab === 'register' ? fullName : undefined);
         if (mockErr) throw new Error(mockErr);
-        
-        // Simülasyon başarılı, yönlendir
+
         router.push('/dashboard');
         router.refresh();
       } else {
-        // Gerçek Supabase Auth
-        if (!supabase) return;
-        
+        if (!supabase) throw new Error('Veritabanı bağlantısı kurulamadı.');
+
         if (activeTab === 'login') {
-          const { error: err } = await supabase.auth.signInWithPassword({ email, password });
+          const { error: err } = await supabase.auth.signInWithPassword({
+            email: email.trim(),
+            password
+          });
           if (err) throw err;
           router.push('/dashboard');
           router.refresh();
         } else if (activeTab === 'forgot_password') {
-          const { error: err } = await supabase.auth.resetPasswordForEmail(email);
+          const { error: err } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+            redirectTo: `${window.location.origin}/auth/reset-password`
+          });
           if (err) throw err;
-          setSuccessMsg('Şifre sıfırlama bağlantısı e-posta adresinize gönderildi.');
+          setSuccessMsg('Şifre sıfırlama bağlantısı e-posta adresinize gönderildi. Gelen kutunuzu (ve spam klasörünü) kontrol edin.');
           setActiveTab('login');
           setLoading(false);
           return;
         } else {
-          const { error: err } = await supabase.auth.signUp({
-            email,
+          const cleanPhone = phone.replace(/\s+/g, '').trim();
+          const { data: signUpData, error: err } = await supabase.auth.signUp({
+            email: email.trim(),
             password,
             options: {
-              data: { full_name: fullName, phone: phone }
+              emailRedirectTo: `${window.location.origin}/auth/callback`,
+              data: { full_name: fullName.trim(), phone: cleanPhone }
             }
           });
           if (err) throw err;
-          setSuccessMsg('Kayıt başarılı! Lütfen e-postanızı kontrol edip hesabınızı onaylayın.');
+
+          // E-posta onayı kapalıysa ve oturum hemen oluştuysa profili eşitleyip doğrudan hesaba yönlendir
+          if (signUpData?.session && signUpData?.user) {
+            try {
+              await supabase.from('profiles').upsert({
+                id: signUpData.user.id,
+                email: signUpData.user.email,
+                full_name: fullName.trim(),
+                phone: cleanPhone
+              }, { onConflict: 'id' });
+            } catch {}
+            router.push('/dashboard');
+            router.refresh();
+            return;
+          }
+
+          setSuccessMsg('Kayıt başarılı! Lütfen e-postanızı kontrol edip onay bağlantısına tıklayın.');
         }
       }
     } catch (err: any) {
-      setError(err.message || 'Bir hata oluştu. Lütfen tekrar deneyin.');
+      setError(translateAuthError(err?.message));
     } finally {
       setLoading(false);
     }
@@ -78,24 +165,24 @@ function AuthContent() {
 
   const handleGoogleLogin = async () => {
     setError(null);
-    
+
     if (isMockMode) {
-      // Test aşamasında olduğumuz için doğrudan giriş yapıyoruz (Simülasyon)
       await mockService.signIn('demo@stformul.com', 'Demo Kullanıcı');
       router.push('/dashboard');
       router.refresh();
     } else {
       try {
         if (!supabase) return;
-        await supabase.auth.signInWithOAuth({
+        const { error: oauthErr } = await supabase.auth.signInWithOAuth({
           provider: 'google',
           options: {
             redirectTo: `${window.location.origin}/auth/callback`
           }
         });
-      } catch (e) {
+        if (oauthErr) throw oauthErr;
+      } catch (e: any) {
         console.error(e);
-        setError('Google girişi başlatılamadı. Lütfen Supabase ayarlarınızı kontrol edin.');
+        setError(translateAuthError(e?.message) || 'Google girişi başlatılamadı.');
       }
     }
   };
@@ -113,8 +200,6 @@ function AuthContent() {
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-neutral-900/60 backdrop-blur-md py-8 px-4 border border-neutral-800 shadow-2xl rounded-xl sm:px-10 relative overflow-hidden">
-          
-          {/* Glowing gradient background element */}
           <div className="absolute -top-40 -right-40 w-80 h-80 bg-green-500/10 rounded-full blur-3xl pointer-events-none" />
           <div className="absolute -bottom-40 -left-40 w-80 h-80 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
 
@@ -122,8 +207,9 @@ function AuthContent() {
           {activeTab !== 'forgot_password' ? (
             <div className="flex border-b border-neutral-800 mb-6">
               <button
-                onClick={() => setActiveTab('login')}
-                className={`w-1/2 pb-3 text-sm font-semibold text-center transition border-b-2 ${
+                type="button"
+                onClick={() => switchTab('login')}
+                className={`w-1/2 pb-3 text-sm font-semibold text-center transition border-b-2 cursor-pointer ${
                   activeTab === 'login'
                     ? 'border-green-500 text-white'
                     : 'border-transparent text-neutral-400 hover:text-neutral-200'
@@ -132,8 +218,9 @@ function AuthContent() {
                 Giriş Yap
               </button>
               <button
-                onClick={() => setActiveTab('register')}
-                className={`w-1/2 pb-3 text-sm font-semibold text-center transition border-b-2 ${
+                type="button"
+                onClick={() => switchTab('register')}
+                className={`w-1/2 pb-3 text-sm font-semibold text-center transition border-b-2 cursor-pointer ${
                   activeTab === 'register'
                     ? 'border-green-500 text-white'
                     : 'border-transparent text-neutral-400 hover:text-neutral-200'
@@ -145,7 +232,7 @@ function AuthContent() {
           ) : (
             <div className="mb-6">
               <p className="text-sm text-neutral-400 mb-4">
-                Hesabınıza bağlı e-posta adresini girin. Size bir şifre sıfırlama bağlantısı göndereceğiz.
+                Hesabınıza bağlı e-posta adresini girin. Size yeni şifre oluşturabileceğiniz bir sıfırlama bağlantısı göndereceğiz.
               </p>
             </div>
           )}
@@ -233,42 +320,81 @@ function AuthContent() {
                     Şifre
                   </label>
                   {activeTab === 'login' && (
-                    <button type="button" onClick={() => setActiveTab('forgot_password')} className="text-xs text-sky-400 hover:text-sky-300 transition">
+                    <button
+                      type="button"
+                      onClick={() => switchTab('forgot_password')}
+                      className="text-xs text-sky-400 hover:text-sky-300 transition cursor-pointer"
+                    >
                       Şifremi unuttum
                     </button>
                   )}
                 </div>
-              <div className="relative">
-                <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-neutral-500">
-                  <Lock className="h-4 w-4" />
-                </span>
+                <div className="relative">
+                  <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-neutral-500">
+                    <Lock className="h-4 w-4" />
+                  </span>
                   <input
-                    type="password"
+                    type={showPassword ? 'text' : 'password'}
                     required
+                    minLength={activeTab === 'register' ? 6 : undefined}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="block w-full pl-10 pr-3 py-2 bg-neutral-950 border border-neutral-800 rounded-lg text-white placeholder-neutral-500 focus:outline-none focus:border-green-500 transition sm:text-sm"
+                    placeholder={activeTab === 'register' ? 'En az 6 karakter' : '••••••••'}
+                    className="block w-full pl-10 pr-10 py-2 bg-neutral-950 border border-neutral-800 rounded-lg text-white placeholder-neutral-500 focus:outline-none focus:border-green-500 transition sm:text-sm"
                   />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(p => !p)}
+                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-neutral-500 hover:text-neutral-300 cursor-pointer"
+                    tabIndex={-1}
+                    title={showPassword ? 'Şifreyi Gizle' : 'Şifreyi Göster'}
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
                 </div>
               </div>
             )}
 
+            {activeTab === 'register' && (
+              <label className="flex items-start gap-2.5 text-xs text-neutral-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={acceptedTerms}
+                  onChange={(e) => setAcceptedTerms(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-neutral-700 bg-neutral-950 text-green-500 focus:ring-green-500 cursor-pointer shrink-0"
+                />
+                <span className="leading-relaxed">
+                  <Link href="/kullanim-kosullari" target="_blank" className="text-sky-400 hover:underline">
+                    Kullanım Koşulları
+                  </Link>
+                  {' '}ve{' '}
+                  <Link href="/kvkk" target="_blank" className="text-sky-400 hover:underline">
+                    KVKK Aydınlatma Metni
+                  </Link>
+                  &apos;ni okudum, onaylıyorum.
+                </span>
+              </label>
+            )}
+
             <div>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full flex justify-center items-center space-x-2 py-2.5 px-4 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-black font-semibold rounded-lg shadow-lg hover:shadow-green-500/25 transition disabled:opacity-50 cursor-pointer"
+              >
+                <span>{loading ? 'Bekleyin...' : activeTab === 'login' ? 'Giriş Yap' : activeTab === 'register' ? 'Kayıt Ol' : 'Bağlantı Gönder'}</span>
+                {!loading && <ArrowRight className="h-4 w-4" />}
+              </button>
+
+              {activeTab === 'forgot_password' && (
                 <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full flex justify-center items-center space-x-2 py-2.5 px-4 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-black font-semibold rounded-lg shadow-lg hover:shadow-green-500/25 transition disabled:opacity-50 cursor-pointer"
+                  type="button"
+                  onClick={() => switchTab('login')}
+                  className="w-full text-center mt-4 text-xs text-neutral-500 hover:text-white transition cursor-pointer"
                 >
-                  <span>{loading ? 'Bekleyin...' : activeTab === 'login' ? 'Giriş Yap' : activeTab === 'register' ? 'Kayıt Ol' : 'Bağlantı Gönder'}</span>
-                  {!loading && <ArrowRight className="h-4 w-4" />}
+                  Giriş sayfasına geri dön
                 </button>
-                
-                {activeTab === 'forgot_password' && (
-                  <button type="button" onClick={() => setActiveTab('login')} className="w-full text-center mt-4 text-xs text-neutral-500 hover:text-white transition">
-                    Giriş sayfasına geri dön
-                  </button>
-                )}
+              )}
             </div>
           </form>
 

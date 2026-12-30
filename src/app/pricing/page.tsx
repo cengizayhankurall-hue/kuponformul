@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { isMockMode, mockService, DEFAULT_PACKAGES, UserProfile } from '@/lib/supabase';
+import { isMockMode, mockService, supabase, DEFAULT_PACKAGES, UserProfile } from '@/lib/supabase';
 import { Check, ShieldCheck, Zap, Star } from 'lucide-react';
 
 export default function PricingPage() {
@@ -17,6 +17,16 @@ export default function PricingPage() {
         if (session && session.user) {
           setUser(session.user);
         }
+      } else if (supabase) {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session && session.user) {
+          setUser({
+            id: session.user.id,
+            email: session.user.email!,
+            full_name: session.user.user_metadata?.full_name || 'Kullanıcı',
+            phone: session.user.user_metadata?.phone || ''
+          });
+        }
       }
     }
     loadUser();
@@ -24,7 +34,6 @@ export default function PricingPage() {
 
   const handlePurchase = async (packageId: string) => {
     if (!user) {
-      // Giriş yapmamışsa yönlendir
       router.push('/auth');
       return;
     }
@@ -32,19 +41,17 @@ export default function PricingPage() {
     setLoadingPkgId(packageId);
     try {
       if (isMockMode) {
-        // 2 saniye ödeme simülasyonu yapalım
         await new Promise(resolve => setTimeout(resolve, 1500));
-        
         await mockService.purchasePackage(user.id, packageId);
         alert('Tebrikler! Ödemeniz başarıyla alındı ve premium üyeliğiniz anında aktifleştirildi.');
         router.push('/dashboard');
         router.refresh();
       } else {
-        // Gerçek ödeme kapısı entegrasyonu (PayTR/iyzico yönlendirmesi)
-        // Buradan backend'e bir ödeme oturumu isteği atılacak
+        // Şu an tüm üyelik özellikleri ücretsiz ve sınırsızdır
+        router.push('/spor-toto');
       }
     } catch (err: any) {
-      alert('Ödeme sırasında bir hata oluştu: ' + err.message);
+      alert('İşlem sırasında bir hata oluştu: ' + err.message);
     } finally {
       setLoadingPkgId(null);
     }
@@ -98,6 +105,15 @@ export default function PricingPage() {
             Hangi paketi seçerseniz seçin, tek bir haftada kupon tasarrufundan abonelik ücretini amorti edebilirsiniz.
           </p>
         </div>
+
+        {/* Ücretsiz Dönem Bilgilendirme Bandı */}
+        {!isMockMode && (
+          <div className="max-w-3xl mx-auto mb-10 p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-center">
+            <p className="text-sm font-bold text-emerald-300">
+              🎉 Şu anda tüm Spor Toto formül ve analiz özellikleri kayıtlı üyelerimize tamamen ÜCRETSİZ ve SINIRSIZ olarak açıktır!
+            </p>
+          </div>
+        )}
 
         {/* Pricing Cards Grid */}
         <div className="grid md:grid-cols-3 gap-8 items-stretch max-w-6xl mx-auto">
@@ -161,9 +177,9 @@ export default function PricingPage() {
                   >
                     <span>
                       {loadingPkgId === pkg.id 
-                        ? 'Ödeme Alınıyor...' 
+                        ? 'Yönlendiriliyor...' 
                         : user 
-                          ? 'Şimdi Satın Al' 
+                          ? (isMockMode ? 'Şimdi Satın Al' : 'Ücretsiz Kullanmaya Başla')
                           : 'Katılmak İçin Giriş Yap'}
                     </span>
                   </button>

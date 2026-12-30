@@ -33,45 +33,74 @@ export default function Navbar() {
   const [analysisOpen, setAnalysisOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  // Oturum ve abonelik kontrolü
+  // Oturum ve abonelik kontrolü (3 saniyelik polling yerine anlık Supabase onAuthStateChange dinleyicisi!)
   useEffect(() => {
-    async function checkAuth() {
-      if (isMockMode) {
-        const { data: { session } } = await mockService.getSession();
-        if (session && session.user) {
-          setUser(session.user);
-          const activeSub = await mockService.getActiveSubscription(session.user.id);
-          setSub(activeSub);
-        } else {
-          setUser(null);
-          setSub(null);
+    let mounted = true;
+
+    async function applySupabaseSession(session: any) {
+      if (!mounted) return;
+      if (session && session.user) {
+        let isAdmin = false;
+        if (dbService && dbService.checkIsAdmin) {
+          isAdmin = await dbService.checkIsAdmin(session.user.id);
         }
+        if (!mounted) return;
+        setUser({
+          id: session.user.id,
+          email: session.user.email!,
+          full_name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || 'Kullanıcı',
+          phone: session.user.user_metadata?.phone || '',
+          is_admin: isAdmin
+        });
+        setSub(null);
       } else {
-        if (!supabase) return;
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session && session.user) {
-          let isAdmin = false;
-          if (dbService && dbService.checkIsAdmin) {
-            isAdmin = await dbService.checkIsAdmin(session.user.id);
-          }
-          
-          setUser({
-            id: session.user.id,
-            email: session.user.email!,
-            full_name: session.user.user_metadata?.full_name || 'Kullanıcı',
-            is_admin: isAdmin
-          });
-          setSub(null);
-        } else {
-          setUser(null);
-          setSub(null);
-        }
+        setUser(null);
+        setSub(null);
       }
     }
 
+    async function checkAuth() {
+      if (isMockMode) {
+        const { data: { session } } = await mockService.getSession();
+        if (!mounted) return;
+        if (session && session.user) {
+          setUser(session.user);
+          const activeSub = await mockService.getActiveSubscription(session.user.id);
+          if (mounted) setSub(activeSub);
+        } else {
+          setUser(null);
+          setSub(null);
+        }
+        return;
+      }
+
+      if (!supabase) return;
+      const { data: { session } } = await supabase.auth.getSession();
+      await applySupabaseSession(session);
+    }
+
     checkAuth();
-    const interval = setInterval(checkAuth, 3000);
-    return () => clearInterval(interval);
+
+    if (isMockMode) {
+      const interval = setInterval(checkAuth, 5000);
+      return () => {
+        mounted = false;
+        clearInterval(interval);
+      };
+    }
+
+    if (!supabase) {
+      return () => { mounted = false; };
+    }
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      applySupabaseSession(session);
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   // Dropdown dışına tıklandığında kapat
