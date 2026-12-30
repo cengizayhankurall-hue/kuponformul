@@ -464,17 +464,21 @@ export default function HomePage() {
       } else {
         const { supabase } = await import('@/lib/supabase');
         if (supabase) {
-          const { data: { session } } = await supabase.auth.getSession();
-          if (session && session.user) {
+          const { data: { user: verifiedUser }, error: userErr } = await supabase.auth.getUser();
+          if (userErr || !verifiedUser) {
+            if (userErr) await supabase.auth.signOut().catch(() => {});
+            setUser(null);
+            setIsPremium(false);
+          } else {
             let isAdmin = false;
             if (dbService && dbService.checkIsAdmin) {
-              isAdmin = await dbService.checkIsAdmin(session.user.id);
+              isAdmin = await dbService.checkIsAdmin(verifiedUser.id);
             }
             setUser({
-              id: session.user.id,
-              email: session.user.email!,
-              full_name: session.user.user_metadata?.full_name || 'Kullanıcı',
-              phone: session.user.user_metadata?.phone || '',
+              id: verifiedUser.id,
+              email: verifiedUser.email!,
+              full_name: verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
+              phone: verifiedUser.user_metadata?.phone || '',
               is_admin: isAdmin
             });
             setIsPremium(true); // Ücretsiz sınırsız erişim

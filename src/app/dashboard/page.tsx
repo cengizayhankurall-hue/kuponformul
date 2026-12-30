@@ -290,26 +290,28 @@ export default function DashboardPage() {
             router.push('/auth');
           }
         } else {
-          // Gerçek Supabase yüklemesi
+          // Gerçek Supabase yüklemesi — getUser() ile kullanıcının sunucuda hâlâ mevcut olduğunu doğrula!
           if (!supabase) return;
-          const { data: { session } } = await supabase.auth.getSession();
-          if (session && session.user) {
-            setUser({
-              id: session.user.id,
-              email: session.user.email!,
-              full_name: session.user.user_metadata?.full_name || 'Kullanıcı',
-              phone: session.user.user_metadata?.phone || ''
-            });
-            const userCoupons = await dbService.getSavedCoupons(session.user.id);
-            if (userCoupons.data) setCoupons(userCoupons.data);
+          const { data: { user: verifiedUser }, error: userErr } = await supabase.auth.getUser();
+          if (userErr || !verifiedUser) {
+            await supabase.auth.signOut().catch(() => {});
+            router.replace('/auth');
+            return;
+          }
 
-            if (SHOW_IDDAA) {
-              await dbService.evaluateIddaaCoupons(session.user.id);
-              const iddaa = await dbService.getIddaaSavedCoupons(session.user.id);
-              if (iddaa.data) setIddaaCoupons(iddaa.data);
-            }
-          } else {
-            router.push('/auth');
+          setUser({
+            id: verifiedUser.id,
+            email: verifiedUser.email!,
+            full_name: verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
+            phone: verifiedUser.user_metadata?.phone || ''
+          });
+          const userCoupons = await dbService.getSavedCoupons(verifiedUser.id);
+          if (userCoupons.data) setCoupons(userCoupons.data);
+
+          if (SHOW_IDDAA) {
+            await dbService.evaluateIddaaCoupons(verifiedUser.id);
+            const iddaa = await dbService.getIddaaSavedCoupons(verifiedUser.id);
+            if (iddaa.data) setIddaaCoupons(iddaa.data);
           }
         }
       } catch (err) {

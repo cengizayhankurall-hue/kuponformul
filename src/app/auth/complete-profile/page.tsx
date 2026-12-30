@@ -20,6 +20,7 @@ export default function CompleteProfilePage() {
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -30,15 +31,16 @@ export default function CompleteProfilePage() {
         setLoading(false);
         return;
       }
-      const { data: { session } } = await supabase.auth.getSession();
+      const { data: { user: verifiedUser }, error: userErr } = await supabase.auth.getUser();
 
-      if (!session || !session.user) {
-        router.push('/auth');
+      if (userErr || !verifiedUser) {
+        await supabase.auth.signOut().catch(() => {});
+        router.replace('/auth');
         return;
       }
 
-      const userMeta = session.user.user_metadata || {};
-      setEmail(session.user.email || '');
+      const userMeta = verifiedUser.user_metadata || {};
+      setEmail(verifiedUser.email || '');
 
       let resolvedName = userMeta.full_name || userMeta.name || '';
       let resolvedPhone = userMeta.phone || '';
@@ -48,7 +50,7 @@ export default function CompleteProfilePage() {
         const { data: prof } = await supabase
           .from('profiles')
           .select('full_name, phone')
-          .eq('id', session.user.id)
+          .eq('id', verifiedUser.id)
           .single();
         if (prof) {
           if (!resolvedName && prof.full_name) resolvedName = prof.full_name;
@@ -74,6 +76,10 @@ export default function CompleteProfilePage() {
     }
     if (digitsOnly.length < 10) {
       setError('Lütfen geçerli bir telefon numarası girin (örn: 05xxxxxxxxx).');
+      return;
+    }
+    if (isInitialCompletion && !acceptedTerms) {
+      setError('Devam etmek için Kullanım Koşulları ve KVKK Aydınlatma Metni\'ni onaylamanız gerekmektedir.');
       return;
     }
 
@@ -255,6 +261,27 @@ export default function CompleteProfilePage() {
                 />
               </div>
             </div>
+
+            {isInitialCompletion && (
+              <label className="flex items-start gap-2.5 text-xs text-neutral-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={acceptedTerms}
+                  onChange={(e) => setAcceptedTerms(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-neutral-700 bg-neutral-950 text-green-500 focus:ring-green-500 cursor-pointer shrink-0"
+                />
+                <span className="leading-relaxed">
+                  <Link href="/kullanim-kosullari" target="_blank" className="text-sky-400 hover:underline">
+                    Kullanım Koşulları
+                  </Link>
+                  {' '}ve{' '}
+                  <Link href="/kvkk" target="_blank" className="text-sky-400 hover:underline">
+                    KVKK Aydınlatma Metni
+                  </Link>
+                  &apos;ni okudum, onaylıyorum.
+                </span>
+              </label>
+            )}
 
             <div className="pt-2">
               <button

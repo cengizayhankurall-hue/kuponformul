@@ -14,14 +14,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   useEffect(() => {
     async function checkAdminAccess() {
       if (!supabase) return;
-      const { data: { session } } = await supabase.auth.getSession();
+      const { data: { user: verifiedUser }, error: userErr } = await supabase.auth.getUser();
       
-      if (!session || !session.user) {
-        router.push('/auth');
+      if (userErr || !verifiedUser) {
+        await supabase.auth.signOut().catch(() => {});
+        router.replace('/auth');
         return;
       }
 
-      const isAdmin = await dbService.checkIsAdmin(session.user.id);
+      const isAdmin = await dbService.checkIsAdmin(verifiedUser.id);
       if (isAdmin) {
         setIsAuthorized(true);
       } else {

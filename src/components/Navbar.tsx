@@ -37,19 +37,34 @@ export default function Navbar() {
   useEffect(() => {
     let mounted = true;
 
-    async function applySupabaseSession(session: any) {
+    async function applySupabaseSession(session: any, verifyServer = false) {
       if (!mounted) return;
       if (session && session.user) {
+        let verifiedUser = session.user;
+        if (verifyServer && supabase) {
+          const { data: userData, error: userErr } = await supabase.auth.getUser();
+          if (!mounted) return;
+          if (userErr || !userData?.user) {
+            // Hesap veritabanından silinmiş veya oturum geçersiz -> yerel token'ı temizle ve çık!
+            await supabase.auth.signOut().catch(() => {});
+            if (!mounted) return;
+            setUser(null);
+            setSub(null);
+            return;
+          }
+          verifiedUser = userData.user;
+        }
+
         let isAdmin = false;
         if (dbService && dbService.checkIsAdmin) {
-          isAdmin = await dbService.checkIsAdmin(session.user.id);
+          isAdmin = await dbService.checkIsAdmin(verifiedUser.id);
         }
         if (!mounted) return;
         setUser({
-          id: session.user.id,
-          email: session.user.email!,
-          full_name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || 'Kullanıcı',
-          phone: session.user.user_metadata?.phone || '',
+          id: verifiedUser.id,
+          email: verifiedUser.email!,
+          full_name: verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name || 'Kullanıcı',
+          phone: verifiedUser.user_metadata?.phone || '',
           is_admin: isAdmin
         });
         setSub(null);
@@ -76,7 +91,7 @@ export default function Navbar() {
 
       if (!supabase) return;
       const { data: { session } } = await supabase.auth.getSession();
-      await applySupabaseSession(session);
+      await applySupabaseSession(session, true);
     }
 
     checkAuth();

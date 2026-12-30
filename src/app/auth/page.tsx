@@ -45,10 +45,12 @@ function AuthContent() {
         return;
       }
       if (!supabase) return;
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user) {
-        router.replace('/dashboard');
+      const { data: { user: verifiedUser }, error: userErr } = await supabase.auth.getUser();
+      if (userErr || !verifiedUser) {
+        if (userErr) await supabase.auth.signOut().catch(() => {});
+        return;
       }
+      router.replace('/dashboard');
     }
     redirectIfLoggedIn();
   }, [router]);
@@ -436,7 +438,7 @@ function AuthContent() {
                       fill="#EA4335"
                     />
                   </svg>
-                  Google ile Giriş Yap
+                  Google ile Devam Et
                 </button>
               </div>
             </div>
