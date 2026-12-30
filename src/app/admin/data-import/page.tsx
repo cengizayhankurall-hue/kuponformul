@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { RefreshCw, UploadCloud, Calendar, CheckCircle2, AlertCircle, Database } from 'lucide-react';
+import { supabase } from '@/lib/supabase';
 
 function parseFlexibleDate(raw: string): { dStr: string; isoDate: string } | null {
   if (!raw) return null;
@@ -156,7 +157,14 @@ export default function DataImportPage() {
       try {
         setSyncMessage('⚡ Sunucu üzerinden Maçkolik senkronizasyonu yapılıyor...');
         const url = days ? `/api/cron/sync-results?days=${days}` : `/api/cron/sync-results?date=${targetDateParam}`;
-        const res = await fetch(url, { method: 'POST' });
+        const headers: Record<string, string> = {};
+        if (supabase) {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.access_token) {
+            headers['Authorization'] = `Bearer ${session.access_token}`;
+          }
+        }
+        const res = await fetch(url, { method: 'POST', headers });
         const data = await res.json();
 
         const count = data.totalSynced ?? data.matchesSynced ?? 0;

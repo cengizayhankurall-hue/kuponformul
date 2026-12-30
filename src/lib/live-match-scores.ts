@@ -21,12 +21,15 @@ const agent = new https.Agent({
 const CACHE_TTL_MS = 45 * 1000; // 45 saniye canlı skor önbelleği
 
 const g = globalThis as unknown as {
-  __liveScoresCache?: {
-    daySlash: string;
+  __liveScoresCacheMap?: Map<string, {
     timestamp: number;
     snapshots: LiveScoreSnapshot[];
-  };
+  }>;
 };
+
+if (!g.__liveScoresCacheMap) {
+  g.__liveScoresCacheMap = new Map();
+}
 
 function httpsGetText(urlStr: string, referer: string, timeoutMs = 4500): Promise<string> {
   return new Promise((resolve) => {
@@ -106,8 +109,9 @@ function formatMinute(rawMin: any, state: number): string | undefined {
  */
 export async function fetchTodayLiveAndFinishedScores(daySlash: string): Promise<LiveScoreSnapshot[]> {
   const now = Date.now();
-  if (g.__liveScoresCache && g.__liveScoresCache.daySlash === daySlash && (now - g.__liveScoresCache.timestamp < CACHE_TTL_MS)) {
-    return g.__liveScoresCache.snapshots;
+  const cached = g.__liveScoresCacheMap!.get(daySlash);
+  if (cached && (now - cached.timestamp < CACHE_TTL_MS)) {
+    return cached.snapshots;
   }
 
   const [progTxt, liveTxt] = await Promise.all([
@@ -184,18 +188,18 @@ export async function fetchTodayLiveAndFinishedScores(daySlash: string): Promise
           continue;
         }
 
-        // LiveData.aspx'te canlı/MS skoru m[7]'de ("1 - 0" veya "1-0") bulunur; yedek olarak m[12]-m[13]
+        // LiveData.aspx'te güncel canlı/MS skoru m[12] - m[13] alanlarındadır; m[7] İLK YARI (İY) skorudur!
         let scoreStr: string | null = null;
-        const rawM7 = String(m[7] || '').trim();
-        const m7Match = rawM7.match(/^(\d+)\s*-\s*(\d+)$/);
-        if (m7Match) {
-          scoreStr = `${m7Match[1]} - ${m7Match[2]}`;
-        } else if (m[12] !== undefined && m[12] !== null && m[12] !== '' && m[13] !== undefined && m[13] !== null && m[13] !== '' && String(m[12]) !== '-1') {
+        if (
+          m[12] !== undefined && m[12] !== null && m[12] !== '' &&
+          m[13] !== undefined && m[13] !== null && m[13] !== '' &&
+          String(m[12]) !== '-1' && String(m[13]) !== '-1'
+        ) {
           scoreStr = `${String(m[12]).trim()} - ${String(m[13]).trim()}`;
         }
         if (!scoreStr) continue;
 
-        const rawIy = String(m[11] || '').trim();
+        const rawIy = String(m[7] || '').trim();
         const iyMatch = rawIy.match(/^(\d+)\s*-\s*(\d+)$/);
         const iyScore = iyMatch ? `${iyMatch[1]}-${iyMatch[2]}` : undefined;
 
@@ -228,7 +232,7 @@ export async function fetchTodayLiveAndFinishedScores(daySlash: string): Promise
 
   const snapshots = Array.from(byId.values());
   if (snapshots.length > 0) {
-    g.__liveScoresCache = { daySlash, timestamp: now, snapshots };
+    g.__liveScoresCacheMap!.set(daySlash, { timestamp: now, snapshots });
   }
   return snapshots;
 }

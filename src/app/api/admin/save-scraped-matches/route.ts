@@ -1,57 +1,8 @@
 import { NextResponse } from 'next/server';
-import https from 'https';
 import { supabase } from '@/lib/supabase';
+import { fetchMackolikPopupMarkets } from '@/lib/mackolik-oddspopup';
 
 export const dynamic = 'force-dynamic';
-
-const popupAgent = new https.Agent({
-  rejectUnauthorized: false,
-  keepAlive: true,
-  maxSockets: 8
-});
-
-function httpGetPopup(urlStr: string, retries = 2, timeoutMs = 6000): Promise<{ status: number; text: string }> {
-  return new Promise((resolve) => {
-    try {
-      const u = new URL(urlStr);
-      const req = https.request({
-        hostname: u.hostname,
-        path: u.pathname + u.search,
-        method: 'GET',
-        agent: popupAgent,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Accept': 'application/json, text/javascript, */*; q=0.01',
-          'Referer': 'https://arsiv.mackolik.com/Genis-Iddaa-Programi',
-          'X-Requested-With': 'XMLHttpRequest'
-        },
-        timeout: timeoutMs
-      }, (res) => {
-        let data = '';
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => {
-          if ((res.statusCode === 502 || res.statusCode === 503 || res.statusCode === 429) && retries > 0) {
-            setTimeout(() => httpGetPopup(urlStr, retries - 1, timeoutMs).then(resolve), 600);
-          } else {
-            resolve({ status: res.statusCode || 200, text: data });
-          }
-        });
-      });
-      req.on('error', () => {
-        if (retries > 0) setTimeout(() => httpGetPopup(urlStr, retries - 1, timeoutMs).then(resolve), 600);
-        else resolve({ status: 500, text: '' });
-      });
-      req.on('timeout', () => {
-        req.destroy();
-        if (retries > 0) setTimeout(() => httpGetPopup(urlStr, retries - 1, timeoutMs).then(resolve), 600);
-        else resolve({ status: 504, text: '' });
-      });
-      req.end();
-    } catch {
-      resolve({ status: 500, text: '' });
-    }
-  });
-}
 
 function cleanOdds(val: any): number | null {
   if (val === undefined || val === null || val === '' || val === '-' || val === 0 || val === '0,00' || val === '0.00') return null;
@@ -73,46 +24,54 @@ interface ExtraPastMatchOdds {
 async function fetchExtraOddsFromPopupServer(eventId: string): Promise<ExtraPastMatchOdds | null> {
   if (!eventId || eventId === '0') return null;
   try {
-    const url = `https://arsiv.mackolik.com/AjaxHandlers/IddaaHandler.aspx?command=oddspopup&e=${eventId}&s=futbol`;
-    const res = await httpGetPopup(url, 2, 6000);
-    if (res.status !== 200 || !res.text || res.text.length < 150) return null;
-    const text = res.text;
-
-    const parsed = JSON.parse(text);
-    const markets = parsed?.data?.matches?.[0]?.bookies?.[0]?.markets || [];
+    const markets = await fetchMackolikPopupMarkets(eventId, { waitOnCooldown: true });
     if (!Array.isArray(markets) || markets.length === 0) return null;
 
     const extra: ExtraPastMatchOdds = {};
     for (const mk of markets) {
       const name = String(mk.name || '').trim();
+      const nameLower = name.toLocaleLowerCase('tr-TR');
       const outcomes: Array<{ name: string; value: any }> = Array.isArray(mk.outcomes) ? mk.outcomes : [];
       if (outcomes.length === 0) continue;
 
-      if (name === '4,5 Alt/Üst' || name === '4.5 Alt/Üst') {
+      if (
+        name === '4,5 Alt/Üst' ||
+        name === '4.5 Alt/Üst' ||
+        ((nameLower === '4,5 alt/üst' || nameLower === '4.5 alt/üst' || nameLower === 'toplam gol 4,5 alt/üst' || nameLower === 'toplam gol 4.5 alt/üst') &&
+          !nameLower.includes('yarı') && !nameLower.includes('korner') && !nameLower.includes('kart'))
+      ) {
         for (const out of outcomes) {
-          const on = String(out.name || '').toLowerCase();
+          const on = String(out.name || '').toLocaleLowerCase('tr-TR');
           const v = cleanOdds(out.value);
           if (!v) continue;
           if (on.includes('üst') || on.includes('ust')) extra.ust_45_odd = v;
           else if (on.includes('alt')) extra.alt_45_odd = v;
         }
-      } else if (name === '1. Yarı 0,5 Alt/Üst' || name === '1. Yarı 0.5 Alt/Üst') {
+      } else if (
+        name === '1. Yarı 0,5 Alt/Üst' ||
+        name === '1. Yarı 0.5 Alt/Üst' ||
+        name === '1.Yarı 0,5 Alt/Üst' ||
+        name === 'İlk Yarı 0,5 Alt/Üst' ||
+        ((nameLower.includes('1. yarı') || nameLower.includes('1.yarı') || nameLower.includes('ilk yarı')) &&
+          (name.includes('0,5') || name.includes('0.5')) &&
+          !nameLower.includes('korner') && !nameLower.includes('kart') && !nameLower.includes('ev') && !nameLower.includes('dep'))
+      ) {
         for (const out of outcomes) {
-          const on = String(out.name || '').toLowerCase();
+          const on = String(out.name || '').toLocaleLowerCase('tr-TR');
           const v = cleanOdds(out.value);
           if (!v) continue;
           if (on.includes('üst') || on.includes('ust')) extra.iy_05_ust_odd = v;
           else if (on.includes('alt')) extra.iy_05_alt_odd = v;
         }
-      } else if (name === 'Toplam Gol Aralığı' || name === 'Toplam Gol Araligi') {
+      } else if (name === 'Toplam Gol Aralığı' || name === 'Toplam Gol Araligi' || name === 'Toplam Gol') {
         for (const out of outcomes) {
           const on = String(out.name || '').trim();
           const v = cleanOdds(out.value);
           if (!v) continue;
-          if (on === '0-1') extra.tg_0_1_odd = v;
-          else if (on === '2-3') extra.tg_2_3_odd = v;
-          else if (on === '4-5') extra.tg_4_5_odd = v;
-          else if (on === '6+' || on === '6 ve Üzeri') extra.tg_6_plus_odd = v;
+          if (on === '0-1' || on === '0 - 1') extra.tg_0_1_odd = v;
+          else if (on === '2-3' || on === '2 - 3') extra.tg_2_3_odd = v;
+          else if (on === '4-5' || on === '4 - 5') extra.tg_4_5_odd = v;
+          else if (on === '6+' || on === '6 ve Üzeri' || on === '6 ve Uzeri') extra.tg_6_plus_odd = v;
         }
       }
     }
@@ -165,16 +124,15 @@ export async function POST(request: Request) {
             const matchTime = rawTime.length === 5 ? `${rawTime}:00` : rawTime;
             const league = String(m[26] || 'Diger').trim();
 
-            const state = typeof m[5] === 'number' ? m[5] : parseInt(m[5]) || 0;
-            const hasIyScore = (m[11] !== undefined && m[11] !== null && m[11] !== '' && m[12] !== undefined && m[12] !== null && m[12] !== '');
-            const isFinished = state === 4 || hasIyScore || m[13] === '2' || (m[13] === '3' && state === 4);
+            // KESİN KURAL: Sadece gerçekten bitmiş (MS, state === 4) maçları kaydet! Canlı veya başlamamış maçı ekleme!
+            const state = typeof m[5] === 'number' ? m[5] : parseInt(m[5], 10) || 0;
+            if (state !== 4) return;
 
             const homeMS = m[8] !== undefined && m[8] !== null && m[8] !== '' ? String(m[8]).trim() : null;
             const awayMS = m[9] !== undefined && m[9] !== null && m[9] !== '' ? String(m[9]).trim() : null;
-            
-            const msScore = (isFinished && homeMS !== null && awayMS !== null && homeMS !== '-1' && awayMS !== '-1') 
-              ? `${homeMS} - ${awayMS}` 
-              : null;
+            if (homeMS === null || awayMS === null || homeMS === '-1' || awayMS === '-1') return;
+
+            const msScore = `${homeMS} - ${awayMS}`;
 
             const homeIY = m[11] !== undefined && m[11] !== null && m[11] !== '' ? String(m[11]).trim() : null;
             const awayIY = m[12] !== undefined && m[12] !== null && m[12] !== '' ? String(m[12]).trim() : null;
@@ -234,29 +192,24 @@ export async function POST(request: Request) {
       });
       const uniqueMatches = Array.from(uniqueMap.values());
 
-      // Eklenti extraOddsByEventId göndermediyse ve sunucu yerel/VPS ise detay oranlarını sunucudan tamamla
+      // Eklenti extraOddsByEventId göndermediyse ve sunucu yerel/VPS ise 403 korumalı ortak oddspopup servisinden tamamla
       if (!dayItem.extraOddsByEventId && !process.env.VERCEL) {
         const needingExtra = uniqueMatches.filter(m =>
           m._eventId &&
           m._eventId !== '0' &&
           (m.ms_1_odd || m.ms_2_odd || m.alt_25_odd || m.ust_25_odd || m.kg_var_odd || m.iy_15_ust_odd)
         );
-        for (let i = 0; i < needingExtra.length; i += 6) {
-          const batch = needingExtra.slice(i, i + 6);
-          await Promise.all(
-            batch.map(async (m) => {
-              const extra = await fetchExtraOddsFromPopupServer(m._eventId);
-              if (!extra) return;
-              if (m.alt_45_odd === null && extra.alt_45_odd != null) m.alt_45_odd = extra.alt_45_odd;
-              if (m.ust_45_odd === null && extra.ust_45_odd != null) m.ust_45_odd = extra.ust_45_odd;
-              if (m.iy_05_alt_odd === null && extra.iy_05_alt_odd != null) m.iy_05_alt_odd = extra.iy_05_alt_odd;
-              if (m.iy_05_ust_odd === null && extra.iy_05_ust_odd != null) m.iy_05_ust_odd = extra.iy_05_ust_odd;
-              if (m.tg_0_1_odd === null && extra.tg_0_1_odd != null) m.tg_0_1_odd = extra.tg_0_1_odd;
-              if (m.tg_2_3_odd === null && extra.tg_2_3_odd != null) m.tg_2_3_odd = extra.tg_2_3_odd;
-              if (m.tg_4_5_odd === null && extra.tg_4_5_odd != null) m.tg_4_5_odd = extra.tg_4_5_odd;
-              if (m.tg_6_plus_odd === null && extra.tg_6_plus_odd != null) m.tg_6_plus_odd = extra.tg_6_plus_odd;
-            })
-          );
+        for (const m of needingExtra) {
+          const extra = await fetchExtraOddsFromPopupServer(m._eventId);
+          if (!extra) continue;
+          if (m.alt_45_odd === null && extra.alt_45_odd != null) m.alt_45_odd = extra.alt_45_odd;
+          if (m.ust_45_odd === null && extra.ust_45_odd != null) m.ust_45_odd = extra.ust_45_odd;
+          if (m.iy_05_alt_odd === null && extra.iy_05_alt_odd != null) m.iy_05_alt_odd = extra.iy_05_alt_odd;
+          if (m.iy_05_ust_odd === null && extra.iy_05_ust_odd != null) m.iy_05_ust_odd = extra.iy_05_ust_odd;
+          if (m.tg_0_1_odd === null && extra.tg_0_1_odd != null) m.tg_0_1_odd = extra.tg_0_1_odd;
+          if (m.tg_2_3_odd === null && extra.tg_2_3_odd != null) m.tg_2_3_odd = extra.tg_2_3_odd;
+          if (m.tg_4_5_odd === null && extra.tg_4_5_odd != null) m.tg_4_5_odd = extra.tg_4_5_odd;
+          if (m.tg_6_plus_odd === null && extra.tg_6_plus_odd != null) m.tg_6_plus_odd = extra.tg_6_plus_odd;
         }
       }
 
@@ -275,6 +228,7 @@ export async function POST(request: Request) {
         }
         totalSaved += dbRows.length;
         processedDates.push(isoDate);
+        (globalThis as any).__lastSyncResultsAt = Date.now();
       }
     }
 

@@ -945,12 +945,12 @@ export default function SistemKuponlariPage() {
                                 <div className="text-sm font-bold font-mono text-white">
                                   {m.score || '0 - 0'}
                                 </div>
-                                <div className="text-[11px] font-black text-emerald-400 flex items-center justify-end gap-1.5">
-                                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                                <div className="text-[11px] font-black text-sky-300 flex items-center justify-end gap-1.5">
+                                  <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                                   <span>CANLI {m.liveMinute || m.liveStatus || ''}</span>
                                 </div>
                               </div>
-                            ) : m.score && (m.isFinished === true || activeTab === 'yesterday') ? (
+                            ) : m.score && (m.isFinished === true || (activeTab === 'yesterday' && m.isFinished !== false && m.score !== '0 - 0')) ? (
                               <div className="space-y-0.5">
                                 <div className="text-sm font-bold font-mono text-white">
                                   {m.score}

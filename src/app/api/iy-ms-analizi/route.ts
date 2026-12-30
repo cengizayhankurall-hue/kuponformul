@@ -677,23 +677,61 @@ async function buildRealYesterdayIyMs(yesterdaySlash: string, yesterdayDot: stri
   return { pastMatches, pastStats: makeStats(pastMatches) };
 }
 
+function needsYesterdayIyMsRefresh(store: Record<string, any>, dates: ReturnType<typeof getIstanbulDates>, now: number): boolean {
+  const todayDisk = store[dates.todayDot];
+  const storedY = store[dates.yesterdayDot];
+  const expectedCount = Array.isArray(storedY?.upcomingMatches)
+    ? storedY.upcomingMatches.filter((m: any) => m.date === dates.yesterdayDot).length
+    : 0;
+  const currentCount = Array.isArray(todayDisk?.pastMatches) ? todayDisk.pastMatches.length : 0;
+  const lastPastTs = Number(todayDisk?.pastUpdatedAt || todayDisk?.timestamp || 0);
+  const lastSyncAt = Number((globalThis as any).__lastSyncResultsAt || 0);
+
+  if (lastSyncAt > lastPastTs) return true;
+  if (expectedCount > 0 && currentCount < expectedCount) {
+    return (now - lastPastTs) > 2 * 60 * 1000;
+  }
+  if (expectedCount === 0 && currentCount < 6) {
+    return (now - lastPastTs) > 5 * 60 * 1000;
+  }
+  return false;
+}
+
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     const forceRefresh = searchParams.get('refresh') === 'true' || searchParams.get('force') === '1';
     const dates = getIstanbulDates();
     const now = Date.now();
+    const existingStore = readDailyStore();
+    const pastNeedsRefresh = needsYesterdayIyMsRefresh(existingStore, dates, now);
 
-    if (!forceRefresh && memoryCache && memoryCache.version === SCHEMA_VERSION && memoryCache.dateDot === dates.todayDot && (now - memoryCache.timestamp < MEMORY_TTL_MS)) {
+    if (!forceRefresh && !pastNeedsRefresh && memoryCache && memoryCache.version === SCHEMA_VERSION && memoryCache.dateDot === dates.todayDot && (now - memoryCache.timestamp < MEMORY_TTL_MS)) {
       return NextResponse.json(memoryCache.payload, {
         headers: { 'Cache-Control': 'no-store, max-age=0' }
       });
     }
 
-    // Disk cache kontrolü (sunucu yeniden başlasa bile son 30 dk içindeyse Maçkolik'i yormadan anında döner)
-    const existingStore = readDailyStore();
+    // Disk cache kontrolü (sunucu yeniden başlasa bile son 30 dk içindeyse bugünü korur; dünün maçları eksikse sadece dünü tazeler!)
     const todayDisk = existingStore[dates.todayDot];
     if (!forceRefresh && todayDisk?.version === SCHEMA_VERSION && Array.isArray(todayDisk.upcomingMatches) && todayDisk.upcomingMatches.length > 0 && (now - (todayDisk.timestamp || 0) < 30 * 60 * 1000)) {
+      let diskPastMatches = todayDisk.pastMatches || [];
+      let diskPastStats = todayDisk.pastStats;
+
+      if (pastNeedsRefresh) {
+        const rebuilt = await buildRealYesterdayIyMs(dates.yesterdaySlash, dates.yesterdayDot, dates.yesterdayYmd);
+        if (rebuilt.pastMatches.length >= diskPastMatches.length) {
+          diskPastMatches = rebuilt.pastMatches;
+          diskPastStats = rebuilt.pastStats;
+        }
+        writeDailyStore(dates.todayDot, {
+          upcomingMatches: todayDisk.upcomingMatches,
+          pastMatches: diskPastMatches,
+          pastStats: diskPastStats,
+          pastUpdatedAt: now
+        });
+      }
+
       const dateSet = new Set<string>();
       const leagueSet = new Set<string>();
       todayDisk.upcomingMatches.forEach((m: any) => {
@@ -717,8 +755,8 @@ export async function GET(request: Request) {
           surpriseCount: todayDisk.upcomingMatches.filter((m: any) => !!m.surpriseOutcome).length
         },
         matches: todayDisk.upcomingMatches,
-        pastStats: todayDisk.pastStats,
-        pastMatches: todayDisk.pastMatches || []
+        pastStats: diskPastStats,
+        pastMatches: diskPastMatches
       };
       memoryCache = { version: SCHEMA_VERSION, dateDot: dates.todayDot, timestamp: now, payload };
       return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store, max-age=0' } });
@@ -852,7 +890,7 @@ export async function GET(request: Request) {
       outcomeCounts: {}
     };
 
-    if (!forceRefresh && store[dates.todayDot]?.version === SCHEMA_VERSION && Array.isArray(store[dates.todayDot]?.pastMatches) && store[dates.todayDot].pastMatches.length > 0) {
+    if (!forceRefresh && !needsYesterdayIyMsRefresh(store, dates, now) && store[dates.todayDot]?.version === SCHEMA_VERSION && Array.isArray(store[dates.todayDot]?.pastMatches) && store[dates.todayDot].pastMatches.length > 0) {
       pastMatches = store[dates.todayDot].pastMatches;
       pastStats = store[dates.todayDot].pastStats;
     } else {
@@ -861,10 +899,10 @@ export async function GET(request: Request) {
       pastStats = builtPast.pastStats;
     }
 
-    // Bugünün gerçek analizlerini diske kaydet (yarın dünün sonuçları için birebir kullanılacak; dolu pastMatches'i boşla ezme!)
+    // Bugünün gerçek analizlerini diske kaydet (yarın dünün sonuçları için birebir kullanılacak; dolu pastMatches'i daha azıyla ezme!)
     const prevPast = store[dates.todayDot]?.pastMatches;
     const prevPastStats = store[dates.todayDot]?.pastStats;
-    if (pastMatches.length === 0 && Array.isArray(prevPast) && prevPast.length > 0) {
+    if (Array.isArray(prevPast) && prevPast.length > pastMatches.length) {
       pastMatches = prevPast;
       pastStats = prevPastStats || pastStats;
     }
@@ -873,7 +911,8 @@ export async function GET(request: Request) {
       writeDailyStore(dates.todayDot, {
         upcomingMatches: validUpcoming,
         pastMatches,
-        pastStats
+        pastStats,
+        pastUpdatedAt: now
       });
     }
 

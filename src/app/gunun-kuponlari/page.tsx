@@ -584,10 +584,10 @@ export default function GununKuponlariPage() {
                               </div>
                               <div className="flex items-center gap-2 shrink-0">
                                 {m.isLive ? (
-                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-black text-emerald-400">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                    <span>{m.score || '0 - 0'}</span>
-                                    <span className="opacity-85">({m.liveMinute || m.liveStatus || 'CANLI'})</span>
+                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-500/35 text-[11px] font-black text-sky-300">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                                    <span>CANLI {m.score || '0 - 0'}</span>
+                                    <span className="text-amber-300">({m.liveMinute || m.liveStatus || 'CANLI'})</span>
                                   </span>
                                 ) : m.isFinished && m.score ? (
                                   <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-black ${
@@ -787,6 +787,9 @@ export default function GununKuponlariPage() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {data.yesterday.coupons.map((coupon) => {
                 const isWinner = coupon.isWinner;
+                const hasUnfinished = coupon.matches.some(m => !m.isFinished);
+                const hasLost = coupon.matches.some(m => m.isFinished && m.won === false);
+                const isPendingCoupon = !isWinner && hasUnfinished && !hasLost;
                 const isExpanded = expandedCoupons[coupon.id] ?? true;
 
                 return (
@@ -795,6 +798,8 @@ export default function GununKuponlariPage() {
                     className={`rounded-3xl border transition-all overflow-hidden ${
                       isWinner 
                         ? 'border-emerald-500/60 bg-emerald-950/10 shadow-emerald-500/10 shadow-lg' 
+                        : isPendingCoupon
+                        ? 'border-amber-500/40 bg-amber-950/10'
                         : 'border-red-500/30 bg-red-950/10'
                     }`}
                   >
@@ -806,6 +811,11 @@ export default function GununKuponlariPage() {
                             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center gap-1">
                               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                               KAZANDI ✅
+                            </span>
+                          ) : isPendingCoupon ? (
+                            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5 text-amber-400" />
+                              DEVAM EDİYOR
                             </span>
                           ) : (
                             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-red-500/20 text-red-400 border border-red-500/40 flex items-center gap-1">
@@ -836,7 +846,11 @@ export default function GununKuponlariPage() {
                           <div 
                             key={m.id}
                             className={`p-3 rounded-2xl border flex flex-col gap-1.5 ${
-                              m.won 
+                              m.isLive
+                                ? 'bg-sky-950/20 border-sky-500/35'
+                                : !m.isFinished
+                                ? 'bg-neutral-900/60 border-neutral-800'
+                                : m.won 
                                 ? 'bg-emerald-950/20 border-emerald-500/30' 
                                 : 'bg-red-950/20 border-red-500/30'
                             }`}
@@ -851,18 +865,33 @@ export default function GununKuponlariPage() {
                                 </span>
                               </div>
                               <div className="flex items-center gap-2">
-                                <span className="text-xs font-black text-neutral-200 px-2 py-0.5 rounded-lg bg-neutral-800 border border-neutral-700">
-                                  Skor: {m.score || '-'}
-                                </span>
-                                {m.won ? (
-                                  <span className="text-[11px] font-black text-emerald-400 flex items-center gap-0.5">
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    TUTTU
+                                {m.isLive ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-500/35 text-[11px] font-black text-sky-300">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                                    <span>CANLI {m.score || '0 - 0'}</span>
+                                    <span className="text-amber-300">({m.liveMinute || m.liveStatus || 'CANLI'})</span>
                                   </span>
+                                ) : m.isFinished ? (
+                                  <>
+                                    <span className="text-xs font-black text-neutral-200 px-2 py-0.5 rounded-lg bg-neutral-800 border border-neutral-700">
+                                      Skor: {m.score || '-'}
+                                    </span>
+                                    {m.won ? (
+                                      <span className="text-[11px] font-black text-emerald-400 flex items-center gap-0.5">
+                                        <CheckCircle2 className="w-3.5 h-3.5" />
+                                        TUTTU
+                                      </span>
+                                    ) : (
+                                      <span className="text-[11px] font-black text-red-400 flex items-center gap-0.5">
+                                        <XCircle className="w-3.5 h-3.5" />
+                                        YATTI
+                                      </span>
+                                    )}
+                                  </>
                                 ) : (
-                                  <span className="text-[11px] font-black text-red-400 flex items-center gap-0.5">
-                                    <XCircle className="w-3.5 h-3.5" />
-                                    YATTI
+                                  <span className="text-[11px] font-bold text-neutral-400 px-2 py-0.5 rounded-lg bg-neutral-800/80 border border-neutral-700 flex items-center gap-1">
+                                    <Clock className="w-3 h-3" />
+                                    Sonuç Bekleniyor
                                   </span>
                                 )}
                               </div>
@@ -891,6 +920,8 @@ export default function GununKuponlariPage() {
                             <span className="text-emerald-400 font-black text-sm">
                               {(coupon.totalOdds * 100).toLocaleString('tr-TR')} ₺ Ödendi
                             </span>
+                          ) : isPendingCoupon ? (
+                            <span className="text-amber-400 font-semibold">Sonuçlar Bekleniyor</span>
                           ) : (
                             <span className="text-red-400 font-semibold">0.00 ₺ (Kayıp)</span>
                           )}

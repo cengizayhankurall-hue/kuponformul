@@ -215,10 +215,295 @@ let cachedDailyResponse: {
   dateKey: string;
   timestamp: number;
   lastLiveScoreUpdate: number;
+  lastYesterdayUpdate: number;
   payload: any;
 } | null = null;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const LIVE_SCORE_REFRESH_INTERVAL = 60 * 1000;
+
+function needsYesterdayDailyRefresh(
+  yesterday: YesterdayDailySummary | null | undefined,
+  lastYesterdayUpdate: number,
+  expectedDateDot: string,
+  now: number
+): boolean {
+  if (!yesterday) return true;
+  if (yesterday.date !== expectedDateDot) return true;
+  if (lastYesterdayUpdate === 0) return true;
+  const lastSyncAt = Number((globalThis as any).__lastSyncResultsAt || 0);
+  if (lastSyncAt > lastYesterdayUpdate) return true;
+  const coupons = Array.isArray(yesterday.coupons) ? yesterday.coupons : [];
+  if (coupons.length === 0) return (now - lastYesterdayUpdate) > 60 * 1000;
+  const hasUnfinished = coupons.some((c: any) =>
+    Array.isArray(c.matches) &&
+    c.matches.some((m: any) => m.isFinished !== true)
+  );
+  return hasUnfinished && (now - lastYesterdayUpdate) > 60 * 1000;
+}
+
+async function evaluateYesterdayDailySummary(
+  dates: ReturnType<typeof getIstanbulDates>
+): Promise<YesterdayDailySummary> {
+  let pastCoupons: DailyCoupon[] = [];
+  let evaluatedYesterdayDateDot = dates.yesterdayDot;
+  let evaluatedYesterdayFormatted = dates.formattedYesterday;
+
+  try {
+    const db = supabase || (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ? (await import('@supabase/supabase-js')).createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) : null);
+    const storedYesterday = loadStoredDailyCoupons(dates.yesterdayDot, false);
+    const hasStoredYesterday = Boolean(
+      storedYesterday &&
+      storedYesterday.length >= 3 &&
+      storedYesterday.every(c => Array.isArray(c.matches) && c.matches.length >= 1)
+    );
+
+    const yesterdaySlash = dates.yesterdayDot.replace(/\./g, '/');
+
+    // Hem Supabase past_matches hem de Maçkolik dünkü/canlı skorlarını paralel çek!
+    const [dbRes, yesterdaySnaps] = await Promise.all([
+      db
+        ? db
+            .from('past_matches')
+            .select('*')
+            .eq('match_date', dates.yesterdayYmd)
+            .not('ms_score', 'is', null)
+        : Promise.resolve({ data: [] as any[] }),
+      fetchTodayLiveAndFinishedScores(yesterdaySlash).catch(() => [])
+    ]);
+
+    let pastDbMatches: any[] = (dbRes as any)?.data || [];
+
+    // SADECE dün kaydedilmiş orijinal kupon YOKSA en yakın geçmiş güne (<= dün, ASLA 2099 gibi gelecek tarihe değil!) fallback yap
+    if (!hasStoredYesterday && pastDbMatches.length < 12 && db) {
+      const latestDateRes: any = await db
+        .from('past_matches')
+        .select('match_date')
+        .lte('match_date', dates.yesterdayYmd)
+        .not('ms_score', 'is', null)
+        .order('match_date', { ascending: false })
+        .limit(1);
+
+      const latestDate = latestDateRes?.data?.[0]?.match_date;
+      if (latestDate) {
+        const [ly, lm, ld] = latestDate.split('-');
+        evaluatedYesterdayDateDot = `${ld}.${lm}.${ly}`;
+        const months = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık'];
+        evaluatedYesterdayFormatted = `${parseInt(ld, 10)} ${months[parseInt(lm, 10) - 1]} ${ly} Dün`;
+
+        const fallbackRes: any = await db
+          .from('past_matches')
+          .select('*')
+          .eq('match_date', latestDate)
+          .not('ms_score', 'is', null);
+        pastDbMatches = fallbackRes?.data || [];
+      }
+    }
+
+    if (hasStoredYesterday && storedYesterday) {
+      const evaluatedList: DailyCoupon[] = [];
+      for (const dc of storedYesterday) {
+        const evalMatches: DailyMatchItem[] = dc.matches.map((m) => {
+          // 1) ÖNCE Maçkolik canlı/program durumunu kontrol et: maç hâlâ CANLI oynanıyorsa ASLA bitmiş (TUTTU/YATTI) sayma!
+          const mkSnap = findLiveScoreForMatch(yesterdaySnaps, m);
+
+          if (mkSnap?.isLive) {
+            return {
+              ...m,
+              score: mkSnap.score,
+              iyScore: mkSnap.iyScore || m.iyScore || undefined,
+              isLive: true,
+              isFinished: false,
+              liveStatus: mkSnap.liveStatus,
+              liveMinute: mkSnap.liveMinute,
+              won: undefined,
+              reason: `Maç devam ediyor (${mkSnap.liveMinute || mkSnap.liveStatus || 'CANLI'})`
+            };
+          }
+
+          // 2) Maç canlı değilse: Supabase past_matches veya Maçkolik kesin bitmiş (state === 4) sonucunu al
+          const dbM = pastDbMatches.find(p =>
+            matchTeams(p.home_team, m.homeTeam) && matchTeams(p.away_team, m.awayTeam)
+          );
+
+          if (mkSnap?.isFinished) {
+            const score = mkSnap.score;
+            const iyScore = mkSnap.iyScore || dbM?.iy_score || m.iyScore || undefined;
+            const won = evaluateScoreWon(m.choice, score, iyScore);
+            return {
+              ...m,
+              score,
+              iyScore,
+              isLive: false,
+              isFinished: true,
+              liveStatus: 'MS',
+              liveMinute: undefined,
+              won,
+              reason: `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
+            };
+          }
+
+          if (dbM?.ms_score) {
+            const score = String(dbM.ms_score).replace(/\s*-\s*/, ' - ');
+            const iyScore = dbM.iy_score || m.iyScore || undefined;
+            const won = evaluateScoreWon(m.choice, dbM.ms_score, iyScore);
+            return {
+              ...m,
+              score,
+              iyScore,
+              isLive: false,
+              isFinished: true,
+              liveStatus: 'MS',
+              liveMinute: undefined,
+              won,
+              reason: `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
+            };
+          }
+
+          return {
+            ...m,
+            score: undefined,
+            isLive: false,
+            isFinished: false,
+            liveStatus: undefined,
+            liveMinute: undefined,
+            won: undefined,
+            reason: 'Maç sonucu bekleniyor'
+          };
+        });
+
+        const totalOdds = Number(evalMatches.reduce((a, b) => a * b.odd, 1).toFixed(2));
+        const finishedMatches = evalMatches.filter(m => m.isFinished === true);
+        const wonCount = finishedMatches.filter(m => m.won === true).length;
+        const lostCount = finishedMatches.filter(m => m.won === false).length;
+        const allFinished = finishedMatches.length === evalMatches.length && evalMatches.length > 0;
+        const isWinner = allFinished && wonCount === evalMatches.length;
+
+        evaluatedList.push({
+          ...dc,
+          totalOdds,
+          matches: evalMatches,
+          isEvaluated: allFinished || lostCount > 0,
+          isWinner,
+          wonMatchesCount: wonCount,
+          badge: isWinner
+            ? `${totalOdds} ORAN / KAZANDI ✅`
+            : (!allFinished && lostCount === 0)
+              ? `${wonCount}/${evalMatches.length} TUTTU (DEVAM EDİYOR)`
+              : `${wonCount}/${evalMatches.length} TUTTU`,
+          theme: isWinner ? 'emerald' : (!allFinished && lostCount === 0 ? 'amber' : 'rose'),
+          wonAmount: isWinner ? Number((totalOdds * (dc.suggestedStake || 50)).toFixed(2)) : 0
+        });
+      }
+      pastCoupons = evaluatedList;
+    } else if (pastDbMatches && pastDbMatches.length >= 8) {
+      const PRIORITY_LEAGUES = ['TSL', 'T1L', 'İNG', 'İNP', 'İNCL', 'İTA', 'İSP', 'ALM', 'FRA', 'HOL', 'POR', 'ŞMP', 'AVL', 'AVKL'];
+      const sorted = [...pastDbMatches].sort((a, b) => {
+        const aP = PRIORITY_LEAGUES.indexOf(a.league);
+        const bP = PRIORITY_LEAGUES.indexOf(b.league);
+        if (aP !== -1 && bP !== -1) return aP - bP;
+        if (aP !== -1) return -1;
+        if (bP !== -1) return 1;
+        return (a.league || '').localeCompare(b.league || '');
+      });
+
+      const buildPastItem = (m: any, choice: string, odd: number, marketName: string, idx: number): DailyMatchItem => {
+        const score = m.ms_score ? String(m.ms_score).replace(/\s*-\s*/, ' - ') : '0 - 0';
+        const won = evaluateScoreWon(choice, m.ms_score || '0-0', m.iy_score);
+        return {
+          id: `past_${m.id || idx}_${idx}`,
+          code: String(m.id || '80000').slice(0, 5),
+          homeTeam: m.home_team,
+          awayTeam: m.away_team,
+          league: m.league || 'Lig',
+          date: evaluatedYesterdayDateDot,
+          time: (m.match_time || '20:00').slice(0, 5),
+          marketName,
+          choice,
+          odd: Number(odd.toFixed(2)),
+          score,
+          iyScore: m.iy_score || undefined,
+          isFinished: true,
+          isLive: false,
+          won,
+          reason: `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
+        };
+      };
+
+      const makePastCoupon = (
+        id: string,
+        title: string,
+        category: DailyCoupon['category'],
+        categoryLabel: string,
+        stake: number,
+        items: DailyMatchItem[]
+      ): DailyCoupon => {
+        const totalOdds = Number(items.reduce((a, b) => a * b.odd, 1).toFixed(2));
+        const wonCount = items.filter(m => m.won).length;
+        const isWinner = items.length > 0 && wonCount === items.length;
+        return {
+          id,
+          title,
+          badge: isWinner ? `${totalOdds} ORAN / KAZANDI ✅` : `${wonCount}/${items.length} TUTTU`,
+          category,
+          categoryLabel,
+          description: 'Dünkü resmi maç sonuçları dökümü.',
+          theme: isWinner ? 'emerald' : 'rose',
+          totalMatches: items.length,
+          totalOdds,
+          suggestedStake: stake,
+          potentialReturn: Number((totalOdds * stake).toFixed(2)),
+          matches: items,
+          isEvaluated: true,
+          isWinner,
+          wonMatchesCount: wonCount,
+          wonAmount: isWinner ? Number((totalOdds * stake).toFixed(2)) : 0
+        };
+      };
+
+      const msPool = sorted.filter(m => parseOdd(m.ms_1_odd) || parseOdd(m.ms_2_odd));
+      const ouPool = sorted.filter(m => parseOdd(m.ust_25_odd));
+
+      const p1Items = msPool.slice(0, 3).map((m, i) => {
+        const o1 = parseOdd(m.ms_1_odd) || 99;
+        const o2 = parseOdd(m.ms_2_odd) || 99;
+        return o1 <= o2
+          ? buildPastItem(m, 'MS 1', o1, 'Maç Sonucu', i)
+          : buildPastItem(m, 'MS 2', o2, 'Maç Sonucu', i);
+      });
+      if (p1Items.length >= 2) {
+        pastCoupons.push(makePastCoupon('past-daily-1', '1. Kupon — Maç Sonucu (Dün)', 'ms_only', 'Sadece MS 1 / MS 2', 100, p1Items));
+      }
+
+      const p2Items = ouPool.slice(0, 3).map((m, i) => buildPastItem(m, '2.5 ÜST', parseOdd(m.ust_25_odd) || 1.75, 'Toplam Gol', i));
+      if (p2Items.length >= 2) {
+        pastCoupons.push(makePastCoupon('past-daily-2', '2. Kupon — 2.5 Üst (Dün)', 'ou_only', 'Sadece 2.5 Üst', 100, p2Items));
+      }
+
+      const p4Items = msPool.slice(3, 5).map((m, i) => {
+        const o1 = parseOdd(m.ms_1_odd) || 99;
+        const o2 = parseOdd(m.ms_2_odd) || 99;
+        return o1 <= o2
+          ? buildPastItem(m, 'MS 1', o1, 'Maç Sonucu', i)
+          : buildPastItem(m, 'MS 2', o2, 'Maç Sonucu', i);
+      });
+      if (p4Items.length >= 1) {
+        pastCoupons.push(makePastCoupon('past-daily-4', '4. Kupon — Kasa Katlama (Dün)', 'banko', 'Kasa Katlama', 250, p4Items));
+      }
+    }
+  } catch (e) {
+    console.warn('Past matches evaluation error:', e);
+  }
+
+  const wonPastCount = pastCoupons.filter(c => c.isWinner).length;
+  return {
+    date: evaluatedYesterdayDateDot,
+    formattedDate: evaluatedYesterdayFormatted,
+    totalCoupons: pastCoupons.length,
+    wonCoupons: wonPastCount,
+    successRate: pastCoupons.length > 0 ? Math.round((wonPastCount / pastCoupons.length) * 100) : 0,
+    coupons: pastCoupons
+  };
+}
 
 function getIstanbulDates() {
   const now = new Date();
@@ -897,6 +1182,7 @@ export async function GET(request: Request) {
         dateKey: dates.todayDot,
         timestamp: stored.timestamp || now,
         lastLiveScoreUpdate: 0,
+        lastYesterdayUpdate: 0,
         payload: {
           success: true,
           version: SCHEMA_VERSION,
@@ -940,6 +1226,16 @@ export async function GET(request: Request) {
               }
             }
           }
+        } catch {}
+      }
+
+      // Dünün sonuçlarında bitmemiş maç varsa, tarih yanlışsa (örn. 01.01.2099) veya Admin yeni sonuç çektiyse anında tazele!
+      if (needsYesterdayDailyRefresh(cachedDailyResponse.payload.yesterday, cachedDailyResponse.lastYesterdayUpdate, dates.yesterdayDot, now)) {
+        cachedDailyResponse.lastYesterdayUpdate = now;
+        try {
+          const freshYesterday = await evaluateYesterdayDailySummary(dates);
+          cachedDailyResponse.payload.yesterday = freshYesterday;
+          saveStoredDailyCoupons(dates.todayDot, cachedDailyResponse.payload.coupons, freshYesterday);
         } catch {}
       }
 
@@ -1266,212 +1562,7 @@ export async function GET(request: Request) {
     // -------------------------------------------------------------
     // 2. DÜNÜN DEĞERLENDİRİLMİŞ GÜNLÜK KUPONLARI (TÜM KUPONLAR)
     // -------------------------------------------------------------
-    let pastCoupons: DailyCoupon[] = [];
-    let evaluatedYesterdayDateDot = dates.yesterdayDot;
-    let evaluatedYesterdayFormatted = dates.formattedYesterday;
-
-    try {
-      const db = supabase || (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ? (await import('@supabase/supabase-js')).createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) : null);
-      let pastDbMatches: any[] = [];
-
-      if (db) {
-        const res: any = await db
-          .from('past_matches')
-          .select('*')
-          .eq('match_date', dates.yesterdayYmd)
-          .not('ms_score', 'is', null);
-        pastDbMatches = res?.data || [];
-
-        if (!pastDbMatches || pastDbMatches.length < 12) {
-          try {
-            const { fetchAndSyncDay } = await import('@/app/api/cron/sync-results/route');
-            await fetchAndSyncDay(dates.yesterdayDot.replace(/\./g, '/'), dates.yesterdayYmd);
-            const refetchRes: any = await db
-              .from('past_matches')
-              .select('*')
-              .eq('match_date', dates.yesterdayYmd)
-              .not('ms_score', 'is', null);
-            pastDbMatches = refetchRes?.data || [];
-          } catch {}
-        }
-
-        if (!pastDbMatches || pastDbMatches.length < 12) {
-          const latestDateRes: any = await db
-            .from('past_matches')
-            .select('match_date')
-            .not('ms_score', 'is', null)
-            .order('match_date', { ascending: false })
-            .limit(1);
-
-          const latestDate = latestDateRes?.data?.[0]?.match_date;
-          if (latestDate) {
-            const [ly, lm, ld] = latestDate.split('-');
-            evaluatedYesterdayDateDot = `${ld}.${lm}.${ly}`;
-            const months = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık'];
-            evaluatedYesterdayFormatted = `${parseInt(ld, 10)} ${months[parseInt(lm, 10) - 1]} ${ly} Dün`;
-
-            const fallbackRes: any = await db
-              .from('past_matches')
-              .select('*')
-              .eq('match_date', latestDate)
-              .not('ms_score', 'is', null);
-            pastDbMatches = fallbackRes?.data || [];
-          }
-        }
-      }
-
-      const storedYesterday = loadStoredDailyCoupons(dates.yesterdayDot, false);
-
-      if (storedYesterday && storedYesterday.length >= 3 && storedYesterday.every(c => Array.isArray(c.matches) && c.matches.length >= 1)) {
-        const evaluatedList: DailyCoupon[] = [];
-        for (const dc of storedYesterday) {
-          const evalMatches: DailyMatchItem[] = dc.matches.map((m) => {
-            const dbM = pastDbMatches.find(p =>
-              (matchTeams(p.home_team, m.homeTeam) && matchTeams(p.away_team, m.awayTeam)) ||
-              matchTeams(p.home_team, m.homeTeam) ||
-              matchTeams(p.away_team, m.awayTeam)
-            );
-            const score = dbM?.ms_score ? String(dbM.ms_score).replace('-', ' - ') : (m.score && m.score !== '0 - 0' ? m.score : '0 - 0');
-            const iyScore = dbM?.iy_score || m.iyScore || undefined;
-            const hasFinished = Boolean(dbM?.ms_score || (m.score && m.score !== '0 - 0'));
-            const won = hasFinished ? evaluateScoreWon(m.choice, dbM?.ms_score || m.score || '0-0', iyScore) : false;
-
-            return {
-              ...m,
-              score,
-              iyScore,
-              won,
-              reason: hasFinished
-                ? `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
-                : 'Maç sonucu henüz girilmedi'
-            };
-          });
-
-          const totalOdds = Number(evalMatches.reduce((a, b) => a * b.odd, 1).toFixed(2));
-          const wonCount = evalMatches.filter(m => m.won).length;
-          const isWinner = wonCount === evalMatches.length;
-
-          evaluatedList.push({
-            ...dc,
-            totalOdds,
-            matches: evalMatches,
-            isEvaluated: true,
-            isWinner,
-            wonMatchesCount: wonCount,
-            badge: isWinner ? `${totalOdds} ORAN / KAZANDI ✅` : `${wonCount}/${evalMatches.length} TUTTU`,
-            theme: isWinner ? 'emerald' : 'rose',
-            wonAmount: isWinner ? Number((totalOdds * (dc.suggestedStake || 50)).toFixed(2)) : 0
-          });
-        }
-        // Dünün TÜM kuponlarını göster (kesme yok!)
-        pastCoupons = evaluatedList;
-      } else if (pastDbMatches && pastDbMatches.length >= 8) {
-        const PRIORITY_LEAGUES = ['TSL', 'T1L', 'İNG', 'İNP', 'İNCL', 'İTA', 'İSP', 'ALM', 'FRA', 'HOL', 'POR', 'ŞMP', 'AVL', 'AVKL'];
-        const sorted = [...pastDbMatches].sort((a, b) => {
-          const aP = PRIORITY_LEAGUES.indexOf(a.league);
-          const bP = PRIORITY_LEAGUES.indexOf(b.league);
-          if (aP !== -1 && bP !== -1) return aP - bP;
-          if (aP !== -1) return -1;
-          if (bP !== -1) return 1;
-          return (a.league || '').localeCompare(b.league || '');
-        });
-
-        const buildPastItem = (m: any, choice: string, odd: number, marketName: string, idx: number): DailyMatchItem => {
-          const score = m.ms_score ? String(m.ms_score).replace('-', ' - ') : '0 - 0';
-          const won = evaluateScoreWon(choice, m.ms_score || '0-0', m.iy_score);
-          return {
-            id: `past_${m.id || idx}_${idx}`,
-            code: String(m.id || '80000').slice(0, 5),
-            homeTeam: m.home_team,
-            awayTeam: m.away_team,
-            league: m.league || 'Lig',
-            date: evaluatedYesterdayDateDot,
-            time: (m.match_time || '20:00').slice(0, 5),
-            marketName,
-            choice,
-            odd: Number(odd.toFixed(2)),
-            score,
-            iyScore: m.iy_score || undefined,
-            won,
-            reason: `Resmi Skor: ${score} (${won ? 'TUTTU ✅' : 'YATTI ❌'})`
-          };
-        };
-
-        const makePastCoupon = (
-          id: string,
-          title: string,
-          category: DailyCoupon['category'],
-          categoryLabel: string,
-          stake: number,
-          items: DailyMatchItem[]
-        ): DailyCoupon => {
-          const totalOdds = Number(items.reduce((a, b) => a * b.odd, 1).toFixed(2));
-          const wonCount = items.filter(m => m.won).length;
-          const isWinner = items.length > 0 && wonCount === items.length;
-          return {
-            id,
-            title,
-            badge: isWinner ? `${totalOdds} ORAN / KAZANDI ✅` : `${wonCount}/${items.length} TUTTU`,
-            category,
-            categoryLabel,
-            description: 'Dünkü resmi maç sonuçları dökümü.',
-            theme: isWinner ? 'emerald' : 'rose',
-            totalMatches: items.length,
-            totalOdds,
-            suggestedStake: stake,
-            potentialReturn: Number((totalOdds * stake).toFixed(2)),
-            matches: items,
-            isEvaluated: true,
-            isWinner,
-            wonMatchesCount: wonCount,
-            wonAmount: isWinner ? Number((totalOdds * stake).toFixed(2)) : 0
-          };
-        };
-
-        // Maç önü oranlara göre (skora bakmadan) 4 temel örnek kupon değerlendirmesi
-        const msPool = sorted.filter(m => parseOdd(m.ms_1_odd) || parseOdd(m.ms_2_odd));
-        const ouPool = sorted.filter(m => parseOdd(m.ust_25_odd));
-
-        const p1Items = msPool.slice(0, 3).map((m, i) => {
-          const o1 = parseOdd(m.ms_1_odd) || 99;
-          const o2 = parseOdd(m.ms_2_odd) || 99;
-          return o1 <= o2
-            ? buildPastItem(m, 'MS 1', o1, 'Maç Sonucu', i)
-            : buildPastItem(m, 'MS 2', o2, 'Maç Sonucu', i);
-        });
-        if (p1Items.length >= 2) {
-          pastCoupons.push(makePastCoupon('past-daily-1', '1. Kupon — Maç Sonucu (Dün)', 'ms_only', 'Sadece MS 1 / MS 2', 100, p1Items));
-        }
-
-        const p2Items = ouPool.slice(0, 3).map((m, i) => buildPastItem(m, '2.5 ÜST', parseOdd(m.ust_25_odd) || 1.75, 'Toplam Gol', i));
-        if (p2Items.length >= 2) {
-          pastCoupons.push(makePastCoupon('past-daily-2', '2. Kupon — 2.5 Üst (Dün)', 'ou_only', 'Sadece 2.5 Üst', 100, p2Items));
-        }
-
-        const p4Items = msPool.slice(3, 5).map((m, i) => {
-          const o1 = parseOdd(m.ms_1_odd) || 99;
-          const o2 = parseOdd(m.ms_2_odd) || 99;
-          return o1 <= o2
-            ? buildPastItem(m, 'MS 1', o1, 'Maç Sonucu', i)
-            : buildPastItem(m, 'MS 2', o2, 'Maç Sonucu', i);
-        });
-        if (p4Items.length >= 1) {
-          pastCoupons.push(makePastCoupon('past-daily-4', '4. Kupon — Kasa Katlama (Dün)', 'banko', 'Kasa Katlama', 250, p4Items));
-        }
-      }
-    } catch (e) {
-      console.warn('Past matches evaluation error:', e);
-    }
-
-    const wonPastCount = pastCoupons.filter(c => c.isWinner).length;
-    const yesterdaySummary: YesterdayDailySummary = {
-      date: evaluatedYesterdayDateDot,
-      formattedDate: evaluatedYesterdayFormatted,
-      totalCoupons: pastCoupons.length,
-      wonCoupons: wonPastCount,
-      successRate: pastCoupons.length > 0 ? Math.round((wonPastCount / pastCoupons.length) * 100) : 0,
-      coupons: pastCoupons
-    };
+    const yesterdaySummary = await evaluateYesterdayDailySummary(dates);
 
     const payload = {
       success: true,
@@ -1491,6 +1582,7 @@ export async function GET(request: Request) {
         dateKey: dates.todayDot,
         timestamp: Date.now(),
         lastLiveScoreUpdate: Date.now(),
+        lastYesterdayUpdate: Date.now(),
         payload
       };
       saveStoredDailyCoupons(dates.todayDot, todayCoupons, yesterdaySummary);
