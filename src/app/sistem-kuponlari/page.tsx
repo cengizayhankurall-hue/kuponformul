@@ -102,6 +102,7 @@ interface ApiResponse {
   version?: number;
   timestamp: number;
   date: string;
+  activeCouponDate?: string;
   coupons: SystemCoupon[];
   yesterday: YesterdaySummary;
 }
@@ -356,10 +357,14 @@ export default function SistemKuponlariPage() {
             }`}
           >
             <Calendar className="w-4 h-4" />
-            <span>Bugünün Kuponları</span>
-            {data?.date && (
+            <span>
+              {data?.activeCouponDate && data.activeCouponDate !== data.date
+                ? 'Sıradaki Günün Kuponları'
+                : 'Bugünün Kuponları'}
+            </span>
+            {(data?.activeCouponDate || data?.date) && (
               <span className={`text-xs px-2 py-0.5 rounded-full ${activeTab === 'today' ? 'bg-black/20 text-black' : 'bg-slate-800 text-slate-300'}`}>
-                {data.date}
+                {data.activeCouponDate || data.date}
               </span>
             )}
           </button>
@@ -886,7 +891,8 @@ export default function SistemKuponlariPage() {
                               )}
 
                               <span className="text-xs text-slate-400 font-medium flex items-center gap-1">
-                                <Clock className="w-3 h-3 text-slate-500" /> {m.time}
+                                <Clock className="w-3 h-3 text-slate-500" />
+                                {m.date ? `${m.date} • ` : ''}{m.time}
                               </span>
                               <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-800/80 text-slate-400">
                                 {m.league}

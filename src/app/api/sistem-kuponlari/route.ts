@@ -10,7 +10,7 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 // Bump version whenever coupon structure or odds rules change so old caches invalidate automatically
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const EXPECTED_COUPON_COUNT = 5;
 
 const agent = new https.Agent({
@@ -343,7 +343,7 @@ function loadStoredPayload(dateStr: string): any | null {
   return null;
 }
 
-function saveStoredCoupons(dateStr: string, coupons: SystemCoupon[], yesterday?: any) {
+function saveStoredCoupons(dateStr: string, coupons: SystemCoupon[], yesterday?: any, activeCouponDate?: string) {
   for (const f of [STORE_FILE, STORE_FILE_PUBLIC]) {
     try {
       const dir = path.dirname(f);
@@ -357,6 +357,7 @@ function saveStoredCoupons(dateStr: string, coupons: SystemCoupon[], yesterday?:
       data[dateStr] = {
         version: SCHEMA_VERSION,
         timestamp: Date.now(),
+        activeCouponDate: activeCouponDate || data[dateStr]?.activeCouponDate || dateStr,
         coupons,
         ...(yesterday ? { yesterday } : (data[dateStr]?.yesterday ? { yesterday: data[dateStr].yesterday } : {}))
       };
@@ -1475,6 +1476,7 @@ export async function GET(request: Request) {
           version: SCHEMA_VERSION,
           timestamp: stored.timestamp || now,
           date: dates.todayDot,
+          activeCouponDate: stored.activeCouponDate || dates.todayDot,
           coupons: stored.coupons,
           yesterday: stored.yesterday || null
         }
@@ -1552,7 +1554,12 @@ export async function GET(request: Request) {
         try {
           const freshYesterday = await evaluateYesterdaySystemSummary(dates);
           cachedSystemResponse.payload.yesterday = freshYesterday;
-          saveStoredCoupons(dates.todayDot, cachedSystemResponse.payload.coupons, freshYesterday);
+          saveStoredCoupons(
+            dates.todayDot,
+            cachedSystemResponse.payload.coupons,
+            freshYesterday,
+            cachedSystemResponse.payload.activeCouponDate
+          );
         } catch {}
       }
 
@@ -1603,13 +1610,15 @@ export async function GET(request: Request) {
       return m.homeTeam && m.awayTeam && hasAnyRealOdd;
     }));
 
+    const parseDotDateTs = (dStr: string): number => {
+      const parts = normalizeDate(dStr).split('.').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return 0;
+      return new Date(parts[2], parts[1] - 1, parts[0]).getTime();
+    };
+    const todayTs = parseDotDateTs(dates.todayDot);
+
     const sortPool = (list: any[]) =>
       [...list].sort((a, b) => {
-        // Bugünün maçları her zaman yarının maçlarından önde olsun
-        const aToday = normalizeDate(a.date) === dates.todayDot ? 1 : 0;
-        const bToday = normalizeDate(b.date) === dates.todayDot ? 1 : 0;
-        if (aToday !== bToday) return bToday - aToday;
-
         const pDiff = getMatchPriority(b) - getMatchPriority(a);
         if (pDiff !== 0) return pDiff;
         const timeDiff = (a.time || '').localeCompare(b.time || '');
@@ -1617,34 +1626,57 @@ export async function GET(request: Request) {
         return getMatchKey(a).localeCompare(getMatchKey(b));
       });
 
-    // Birincil havuz: Bugünün oynanmamış maçları (en az 18 ise), yoksa bugünün tüm maçları
-    let primaryPool: any[] = [];
-    if (todayUnplayed.length >= 18) {
-      primaryPool = sortPool(todayUnplayed);
-    } else if (todayMatches.length >= 12) {
-      primaryPool = sortPool(todayMatches);
-    } else {
-      primaryPool = sortPool(upcomingReal.length > 0 ? upcomingReal : todayMatches);
+    // KESİN TEK-GÜN KURALI:
+    // Her sistem kuponu SADECE TEK BİR GÜNÜN maçlarından oluşur (2-3 gün karıştırılmaz!).
+    // Önce bugünün oynanmamış maçlarına bakılır (>= 9 maç varsa bugün kullanılır);
+    // Bugün yeterli maç yoksa/tüm maçlar bittiyse otomatik olarak bir sonraki tek maç gününe geçilir!
+    const byDateUnplayed = new Map<string, any[]>();
+    for (const m of upcomingReal) {
+      const dDot = normalizeDate(m.date);
+      const dTs = parseDotDateTs(dDot);
+      if (!dDot || dTs < todayTs) continue;
+      const isFinished = m.status === 'MS' || (m.score && m.score !== '-' && m.score !== '' && !m.isLive);
+      const isPast = dDot === dates.todayDot && isMatchPast(dDot, m.time);
+      if (isFinished || isPast) continue;
+      if (!byDateUnplayed.has(dDot)) byDateUnplayed.set(dDot, []);
+      byDateUnplayed.get(dDot)!.push({ ...m, date: dDot });
     }
 
-    // Genişletilmiş yedek havuz (sadece bugünün havuzunda gerçek resmi marketi olan yeterli maç çıkmazsa kullanılır)
-    const extendedPool = sortPool(upcomingReal.length > primaryPool.length ? upcomingReal : primaryPool);
+    const sortedFutureDays = Array.from(byDateUnplayed.keys()).sort((a, b) => parseDotDateTs(a) - parseDotDateTs(b));
+
+    let selectedDayDot = dates.todayDot;
+    let selectedDayMatches: any[] = [];
+
+    // 1) Bugün >= 9 oynanmamış maç varsa kesinlikle BUGÜN
+    if ((byDateUnplayed.get(dates.todayDot)?.length || 0) >= 9) {
+      selectedDayDot = dates.todayDot;
+      selectedDayMatches = byDateUnplayed.get(dates.todayDot)!;
+    } else {
+      // 2) Bugün oynanmamış yeterli maç yoksa, >= 9 maçı olan EN YAKIN TEK GÜNÜ seç (örn. yarın)
+      const nextQualifyingDay = sortedFutureDays.find(d => d !== dates.todayDot && (byDateUnplayed.get(d)?.length || 0) >= 9);
+      if (nextQualifyingDay) {
+        selectedDayDot = nextQualifyingDay;
+        selectedDayMatches = byDateUnplayed.get(nextQualifyingDay)!;
+      } else if (sortedFutureDays.length > 0) {
+        // Hiçbir tek günde 9 maç yoksa en çok maçı olan tek günü seç
+        const bestSingleDay = [...sortedFutureDays].sort((a, b) => (byDateUnplayed.get(b)?.length || 0) - (byDateUnplayed.get(a)?.length || 0))[0];
+        selectedDayDot = bestSingleDay;
+        selectedDayMatches = byDateUnplayed.get(bestSingleDay)!;
+      } else {
+        selectedDayDot = dates.todayDot;
+        selectedDayMatches = todayMatches;
+      }
+    }
+
+    // Birincil ve genişletilmiş havuz AYNI TEK GÜN (selectedDayDot) ile sınırlı kalır!
+    const primaryPool = sortPool(selectedDayMatches);
+    const extendedPool = primaryPool;
 
     // Resmi Maçkolik oddspopup oranlarını + Supabase past_matches (~400K maç) analiz profillerini paralel çek!
     await Promise.all([
-      enrichMatchesWithExtendedOdds(primaryPool, 55),
-      enrichMatchesWithDbProfiles(primaryPool, dates.todayYmd, 55)
+      enrichMatchesWithExtendedOdds(primaryPool, 65),
+      enrichMatchesWithDbProfiles(primaryPool, dates.todayYmd, 65)
     ]);
-
-    // Eğer birincil havuzda yeterli İY/MS veya Kombo marketli maç yoksa, geniş havuzdan da takviye zenginleştirme yap
-    const richIyMsCount = primaryPool.filter(m => m.extendedOdds?.iyms && Object.keys(m.extendedOdds.iyms).length >= 5).length;
-    const richComboCount = primaryPool.filter(m => m.extendedOdds?.msKgVar || m.extendedOdds?.msOu25).length;
-    if (richIyMsCount < 14 || richComboCount < 14) {
-      await Promise.all([
-        enrichMatchesWithExtendedOdds(extendedPool, 65),
-        enrichMatchesWithDbProfiles(extendedPool, dates.todayYmd, 65)
-      ]);
-    }
 
     // =============================================================
     // KUPONLAR ARASI BENZERSİZ MAÇ KİMLİĞİ (matchKey) TAKİBİ
@@ -2251,7 +2283,7 @@ export async function GET(request: Request) {
 
     // Günün 5 kuponunu kalıcı depoya kaydet
     if (todayCoupons.length >= EXPECTED_COUPON_COUNT && todayCoupons.every(c => c.matches.length === 9)) {
-      saveStoredCoupons(dates.todayDot, todayCoupons);
+      saveStoredCoupons(dates.todayDot, todayCoupons, undefined, selectedDayDot);
     }
 
     // -------------------------------------------------------------
@@ -2264,6 +2296,7 @@ export async function GET(request: Request) {
       version: SCHEMA_VERSION,
       timestamp: Date.now(),
       date: dates.todayDot,
+      activeCouponDate: selectedDayDot,
       coupons: todayCoupons,
       yesterday: yesterdaySummary
     };
@@ -2277,7 +2310,7 @@ export async function GET(request: Request) {
         lastYesterdayUpdate: Date.now(),
         payload
       };
-      saveStoredCoupons(dates.todayDot, todayCoupons, yesterdaySummary);
+      saveStoredCoupons(dates.todayDot, todayCoupons, yesterdaySummary, selectedDayDot);
     }
 
     return NextResponse.json(payload);
